@@ -1,0 +1,1328 @@
+package com.gerasql.parser.app;
+
+import com.gerasql.lexer.dto.Token;
+import com.gerasql.parser.dto.Column;
+import com.gerasql.parser.dto.Constraint;
+import com.gerasql.parser.dto.Expression;
+import com.gerasql.parser.dto.Order;
+import com.gerasql.parser.dto.Privilege;
+import com.gerasql.parser.dto.Routine;
+import com.gerasql.parser.dto.SystemPrivilege;
+import com.gerasql.storage.Tipos;
+
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Supplier;
+
+public class Parser {
+
+    // Las expresiones se procesan con recursión: sin límite, una consulta podría agotar la pila
+    private static final int MAX_OPERACIONES = 500;
+    private static final int MAX_NIVELES = 100;
+
+    // No pueden ser alias sin AS: "a LEFT JOIN b" se leería como un INNER JOIN con alias LEFT
+    private static final Set<String> NO_ALIAS = Set.of(
+            "INNER", "JOIN", "ON", "AS", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
+            "USING", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION"
+    );
+
+    public static final Set<String> AGREGADOS = Set.of("COUNT", "SUM", "AVG", "MIN", "MAX");
+
+    private final List<Token> tokens;
+    private int posicion = 0;
+
+    private int profundidad = 0;
+    private int operaciones = 0;
+
+    public Parser(List<Token> tokens) {
+        this.tokens = tokens;
+    }
+
+
+    // =====================================
+    // UTILIDADES
+    // =====================================
+
+    private Token peek() {
+        return tokens.get(posicion);
+    }
+
+
+    private Token advance() {
+        Token actual = peek();
+
+        if (!actual.getTipo().equals("EOF")) {
+            posicion++;
+        }
+
+        return actual;
+    }
+
+
+    private Token expect(String tipo) {
+
+        Token actual = peek();
+
+        if (!actual.getTipo().equals(tipo)) {
+            throw error("Se esperaba " + tipo +
+                    " pero se encontró " + actual.getTipo());
+        }
+
+        return advance();
+    }
+
+
+    private boolean avanzarSi(String tipo) {
+
+        if (!peek().getTipo().equals(tipo)) {
+            return false;
+        }
+
+        advance();
+        return true;
+    }
+
+
+    // USER, TRIGGER, JOIN... no son palabras reservadas: siguen sirviendo como nombres de columna
+    private static String palabra(Token token) {
+        return token.getTipo().equals("IDENTIFIER")
+                ? token.getValor().toUpperCase(Locale.ROOT)
+                : token.getTipo();
+    }
+
+
+    private boolean esPalabra(String esperada) {
+        return palabra(peek()).equals(esperada);
+    }
+
+
+    private boolean avanzarSiPalabra(String esperada) {
+
+        if (!esPalabra(esperada)) {
+            return false;
+        }
+
+        advance();
+        return true;
+    }
+
+
+    private void expectPalabra(String esperada) {
+        if (!avanzarSiPalabra(esperada)) {
+            throw error("Se esperaba " + esperada + " pero se encontró " + palabra(peek()));
+        }
+    }
+
+
+    private String identificador() {
+        return expect("IDENTIFIER").getValor();
+    }
+
+
+    // Uno o más elementos separados por comas
+    private <T> List<T> lista(Supplier<T> elemento) {
+
+        List<T> elementos = new ArrayList<>();
+
+        do {
+            elementos.add(elemento.get());
+        } while (avanzarSi("COMMA"));
+
+        return elementos;
+    }
+
+
+    private IllegalArgumentException error(String mensaje) {
+        return new IllegalArgumentException(
+                "Error sintáctico: " + mensaje
+        );
+    }
+
+
+    // =====================================
+    // INSTRUCCIONES
+    // =====================================
+
+    public Statement parse() {
+
+        Statement resultado = switch (palabra(peek())) {
+            case "CREATE" -> parseCreate();
+            case "DROP" -> parseDrop();
+            case "ALTER" -> palabra(tokens.get(posicion + 1)).equals("TABLE") ? parseAlterTable() : parseAlterUser();
+            case "GRANT", "REVOKE" -> parseGrant();
+            case "EXPORT" -> {
+                advance();
+                expectPalabra("DATABASE");
+                yield new Export();
+            }
+            case "BEGIN", "COMMIT", "ROLLBACK" -> new Transaction(Transaction.Tipo.valueOf(palabra(advance())));
+            default -> parseDatos();
+        };
+
+        avanzarSi("SEMICOLON");
+        expect("EOF");
+
+        return resultado;
+    }
+
+
+    // Las que también se pueden usar dentro de un programa
+    private Statement parseDatos() {
+        return switch (palabra(peek())) {
+            case "SELECT" -> parseSelect();
+            case "EXPLAIN" -> {
+                advance();
+                yield new Explain(parseSelect());
+            }
+            case "SET" -> {
+                advance();
+                expectPalabra("TIME");
+                expectPalabra("ZONE");
+                yield new SetZona(expect("STRING").getValor());
+            }
+            case "INSERT" -> parseInsert();
+            case "UPDATE" -> parseUpdate();
+            case "DELETE" -> parseDelete();
+            case "CALL" -> parseCall();
+            default -> throw error("Instrucción SQL no reconocida: " + palabra(peek()));
+        };
+    }
+
+
+    private Statement parseCreate() {
+
+        expect("CREATE");
+
+        boolean reemplazar = avanzarSi("OR");
+
+        if (reemplazar) {
+            expectPalabra("REPLACE");
+        }
+
+        return switch (palabra(peek())) {
+            case "FUNCTION", "PROCEDURE" -> new CreateObject.CreateRoutine(reemplazar, parseRutina(null));
+            case "PACKAGE" -> parseCreatePackage(reemplazar);
+            case "TRIGGER" -> parseCreateTrigger(reemplazar);
+            default -> {
+
+                if (reemplazar) {
+                    throw error("OR REPLACE solo se puede usar con FUNCTION, PROCEDURE, PACKAGE o TRIGGER");
+                }
+
+                yield switch (palabra(peek())) {
+                    case "USER" -> parseCreateUser();
+                    case "INDEX", "UNIQUE" -> parseCreateIndex();
+                    case "JOB" -> parseCreateJob();
+                    default -> parseCreateTable();
+                };
+            }
+        };
+    }
+
+
+    private Statement parseDrop() {
+
+        expectPalabra("DROP");
+
+        String tipo = palabra(advance());
+
+        return switch (tipo) {
+            case "USER" -> new DropUser(identificador());
+            case "TABLE", "INDEX", "JOB", "FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER" ->
+                    new DropObject(tipo, identificador());
+            default -> throw error("No se puede eliminar: " + tipo);
+        };
+    }
+
+
+    private CreateUser parseCreateUser() {
+
+        expectPalabra("USER");
+
+        String nombre = identificador();
+
+        expectPalabra("PASSWORD");
+
+        String password = expect("STRING").getValor();
+
+        return new CreateUser(nombre, password, avanzarSiPalabra("ADMIN"));
+    }
+
+
+    private AlterUser parseAlterUser() {
+
+        expectPalabra("ALTER");
+        expectPalabra("USER");
+
+        String nombre = identificador();
+
+        expectPalabra("PASSWORD");
+
+        return new AlterUser(nombre, expect("STRING").getValor());
+    }
+
+
+    private Statement parseGrant() {
+
+        boolean conceder = palabra(advance()).equals("GRANT");
+
+        if (esPalabra("CREATE")) {
+
+            Set<SystemPrivilege> creacion = EnumSet.copyOf(lista(this::parsePrivilegioCreacion));
+
+            expectPalabra(conceder ? "TO" : "FROM");
+
+            return new GrantCreate(conceder, creacion, identificador());
+        }
+
+        Set<Privilege> privilegios = avanzarSiPalabra("ALL")
+                ? EnumSet.allOf(Privilege.class)
+                : EnumSet.copyOf(lista(this::parsePrivilegio));
+
+        expectPalabra("ON");
+
+        String tableName = identificador();
+
+        expectPalabra(conceder ? "TO" : "FROM");
+
+        return new Grant(conceder, privilegios, tableName, identificador());
+    }
+
+
+    private SystemPrivilege parsePrivilegioCreacion() {
+
+        expect("CREATE");
+
+        String tipo = palabra(advance());
+
+        return switch (tipo) {
+            case "TABLE", "PROCEDURE", "TRIGGER", "JOB" -> SystemPrivilege.valueOf(tipo);
+            default -> throw error("Usa CREATE TABLE, CREATE PROCEDURE, CREATE TRIGGER o CREATE JOB");
+        };
+    }
+
+
+    private Privilege parsePrivilegio() {
+
+        String privilegio = palabra(advance());
+
+        return switch (privilegio) {
+            case "SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES" -> Privilege.valueOf(privilegio);
+            default -> throw error("Privilegio no válido: " + privilegio);
+        };
+    }
+
+
+    private CreateTable parseCreateTable() {
+
+        expect("TABLE");
+
+        String tableName = identificador();
+        List<Column> columnas = new ArrayList<>();
+        List<String> noNulas = new ArrayList<>();
+        List<Constraint> restricciones = new ArrayList<>();
+
+        expect("LPAREN");
+
+        do {
+
+            Constraint restriccion = parseRestriccion();
+
+            if (restriccion != null) {
+                restricciones.add(restriccion);
+                continue;
+            }
+
+            Column columna = parseColumna();
+
+            columnas.add(columna);
+            parseOpciones(columna.getNombre(), noNulas, restricciones);
+
+        } while (avanzarSi("COMMA"));
+
+        expect("RPAREN");
+
+        if (restricciones.stream().filter(r -> r instanceof Constraint.Index i && i.primario()).count() > 1) {
+            throw error("Una tabla solo puede tener una PRIMARY KEY");
+        }
+
+        return new CreateTable(tableName, columnas, noNulas, restricciones);
+    }
+
+
+    // Lo que puede seguir al tipo de una columna, en cualquier orden
+    private void parseOpciones(String columna, List<String> noNulas, List<Constraint> restricciones) {
+
+        while (true) {
+
+            if (avanzarSi("NOT")) {
+                expect("NULL");
+                noNulas.add(columna);
+            } else if (avanzarSiPalabra("PRIMARY")) {
+                expectPalabra("KEY");
+                restricciones.add(new Constraint.Index(null, true, true, List.of(columna)));
+            } else if (avanzarSiPalabra("UNIQUE")) {
+                restricciones.add(new Constraint.Index(null, true, false, List.of(columna)));
+            } else if (esPalabra("REFERENCES")) {
+                restricciones.add(parseReferencia(List.of(columna)));
+            } else {
+                return;
+            }
+        }
+    }
+
+
+    // PRIMARY KEY (...) o FOREIGN KEY (...). Devuelve null si es otra cosa: "primary INT" es una columna
+    private Constraint parseRestriccion() {
+
+        if (!palabra(tokens.get(Math.min(posicion + 1, tokens.size() - 1))).equals("KEY")) {
+            return null;
+        }
+
+        if (avanzarSiPalabra("PRIMARY")) {
+            advance();
+            return new Constraint.Index(null, true, true, parseColumnas());
+        }
+
+        if (avanzarSiPalabra("FOREIGN")) {
+            advance();
+            return parseReferencia(parseColumnas());
+        }
+
+        return null;
+    }
+
+
+    private Constraint parseReferencia(List<String> columnas) {
+
+        expectPalabra("REFERENCES");
+
+        String tabla = identificador();
+        List<String> referencias = parseColumnas();
+        boolean cascada = avanzarSiPalabra("ON");
+
+        if (cascada) {
+            expect("DELETE");
+            expectPalabra("CASCADE");
+        }
+
+        return new Constraint.ForeignKey(columnas, tabla, referencias, cascada);
+    }
+
+
+    private List<String> parseColumnas() {
+
+        expect("LPAREN");
+        List<String> columnas = lista(this::identificador);
+        expect("RPAREN");
+
+        return columnas;
+    }
+
+
+    private AlterTable parseAlterTable() {
+
+        expectPalabra("ALTER");
+        expect("TABLE");
+
+        String tableName = identificador();
+
+        expectPalabra("ADD");
+
+        Constraint restriccion = parseRestriccion();
+
+        if (restriccion == null) {
+            throw error("Solo se puede añadir PRIMARY KEY o FOREIGN KEY");
+        }
+
+        return new AlterTable(tableName, restriccion);
+    }
+
+
+    private AlterTable parseCreateIndex() {
+
+        boolean unico = avanzarSiPalabra("UNIQUE");
+
+        expectPalabra("INDEX");
+
+        String nombre = identificador();
+
+        expectPalabra("ON");
+
+        String tableName = identificador();
+
+        return new AlterTable(tableName, new Constraint.Index(nombre, unico, false, parseColumnas()));
+    }
+
+
+    private CreateJob parseCreateJob() {
+
+        expectPalabra("JOB");
+
+        String nombre = identificador();
+
+        expectPalabra("SCHEDULE");
+
+        String cron = expect("STRING").getValor();
+
+        expectPalabra("AS");
+
+        return new CreateJob(nombre, cron, parseDatos());
+    }
+
+
+    private Column parseColumna() {
+        return new Column(identificador(), parseTipo());
+    }
+
+
+    private String parseTipo() {
+
+        Token tipo = advance();
+
+        String nombre = Tipos.porNombre(palabra(tipo));
+
+        if (nombre == null) {
+            throw error("Tipo de dato no válido: " + tipo.getValor());
+        }
+
+        if (nombre.equals("TIMESTAMP") && avanzarSiPalabra("WITH")) {
+            expectPalabra("TIME");
+            expectPalabra("ZONE");
+            return "TIMESTAMPTZ";
+        }
+
+        if (palabra(tipo).equals("DOUBLE")) {
+            avanzarSiPalabra("PRECISION");
+        }
+
+        if (nombre.equals("DECIMAL") && avanzarSi("LPAREN")) {
+
+            Object digitos = numero(expect("NUMBER").getValor());
+            Object decimales = avanzarSi("COMMA") ? numero(expect("NUMBER").getValor()) : (Object) 0;
+            expect("RPAREN");
+
+            if (!(digitos instanceof Integer p && decimales instanceof Integer s
+                    && p >= 1 && p <= Tipos.MAX_DIGITOS && s <= p)) {
+                throw error("DECIMAL admite de 1 a " + Tipos.MAX_DIGITOS + " dígitos, y no más decimales que dígitos");
+            }
+
+            return "DECIMAL(" + digitos + "," + decimales + ")";
+        }
+
+        return nombre;
+    }
+
+
+    private Insert parseInsert() {
+
+        expect("INSERT");
+        expect("INTO");
+
+        String tableName = identificador();
+        List<String> columnas = peek().getTipo().equals("LPAREN") ? parseColumnas() : List.of();
+
+        expect("VALUES");
+        expect("LPAREN");
+        List<Expression> valores = lista(this::parseExpresion);
+        expect("RPAREN");
+
+        return new Insert(tableName, columnas, valores);
+    }
+
+
+    private Select parseSelect() {
+
+        expect("SELECT");
+
+        List<Select.Columna> columnas = avanzarSi("STAR") ? List.of() : lista(this::parseColumnaSelect);
+        List<Select.Tabla> tablas = new ArrayList<>();
+
+        if (avanzarSi("FROM")) {
+
+            tablas.add(new Select.Tabla(identificador(), parseAlias(), null, false, false));
+
+            while (esPalabra("INNER") || esPalabra("JOIN") || esPalabra("LEFT")
+                    || esPalabra("RIGHT") || esPalabra("FULL")) {
+
+                boolean completa = avanzarSiPalabra("FULL");
+                boolean externa = completa || avanzarSiPalabra("LEFT");
+                boolean conserva = completa || !externa && avanzarSiPalabra("RIGHT");
+
+                if (!avanzarSiPalabra(externa || conserva ? "OUTER" : "INNER") && !esPalabra("JOIN")) {
+                    throw error("Se esperaba JOIN pero se encontró " + palabra(peek()));
+                }
+
+                expectPalabra("JOIN");
+
+                String tableName = identificador();
+                String alias = parseAlias();
+
+                expectPalabra("ON");
+
+                tablas.add(new Select.Tabla(tableName, alias, parseExpresion(), externa, conserva));
+            }
+
+        } else if (columnas.isEmpty()) {
+            throw error("SELECT * necesita FROM");
+        }
+
+        Expression where = parseWhere();
+        List<Expression> grupo = List.of();
+        List<Order> orden = List.of();
+
+        if (avanzarSiPalabra("GROUP")) {
+
+            expect("BY");
+            grupo = lista(this::parseExpresion);
+
+            if (grupo.stream().anyMatch(Expression.Literal.class::isInstance)) {
+                throw error("GROUP BY necesita columnas o expresiones, no valores fijos");
+            }
+        }
+
+        Expression having = avanzarSiPalabra("HAVING") ? parseExpresion() : null;
+
+        if (avanzarSi("ORDER")) {
+            expect("BY");
+            orden = lista(this::parseOrden);
+        }
+
+        Expression limite = avanzarSiPalabra("LIMIT") ? parseExpresion() : null;
+        Expression desplazamiento = avanzarSiPalabra("OFFSET") ? parseExpresion() : null;
+
+        return new Select(columnas, tablas, where, grupo, having, orden, limite, desplazamiento);
+    }
+
+
+    private Select.Columna parseColumnaSelect() {
+
+        Expression expresion = parseExpresion();
+
+        return new Select.Columna(expresion, avanzarSiPalabra("AS") ? identificador() : null);
+    }
+
+
+    private String parseAlias() {
+
+        if (avanzarSiPalabra("AS")) {
+            return identificador();
+        }
+
+        return peek().getTipo().equals("IDENTIFIER") && !NO_ALIAS.contains(palabra(peek()))
+                ? identificador()
+                : null;
+    }
+
+
+    private Order parseOrden() {
+
+        Expression expresion = parseExpresion();
+
+        if (expresion instanceof Expression.Literal) {
+            throw error("ORDER BY necesita una columna o una expresión, no un valor fijo");
+        }
+
+        if (avanzarSiPalabra("COLLATE")) {
+            expresion = new Expression.Llamada(
+                    "ORDER COLLATE", List.of(expresion, new Expression.Literal(expect("STRING").getValor()))
+            );
+        }
+
+        boolean descendente = avanzarSi("DESC");
+
+        if (!descendente) {
+            avanzarSi("ASC");
+        }
+
+        return new Order(expresion, descendente);
+    }
+
+
+    private Update parseUpdate() {
+
+        expect("UPDATE");
+
+        String tableName = identificador();
+
+        expect("SET");
+
+        Map<String, Expression> asignaciones = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+
+        do {
+
+            String columna = identificador();
+
+            expect("EQUALS");
+
+            if (asignaciones.put(columna, parseExpresion()) != null) {
+                throw error("Columna repetida en SET: " + columna);
+            }
+
+        } while (avanzarSi("COMMA"));
+
+        return new Update(tableName, asignaciones, parseWhere());
+    }
+
+
+    private Delete parseDelete() {
+
+        expect("DELETE");
+        expect("FROM");
+
+        String tableName = identificador();
+
+        return new Delete(tableName, parseWhere());
+    }
+
+
+    // Devuelve null si no hay WHERE
+    private Expression parseWhere() {
+        return avanzarSi("WHERE") ? parseExpresion() : null;
+    }
+
+
+    private Call parseCall() {
+
+        expectPalabra("CALL");
+
+        String nombre = identificador();
+
+        if (avanzarSi("DOT")) {
+            nombre += "." + identificador();
+        }
+
+        return new Call(nombre, parseArgumentos());
+    }
+
+
+    private List<Expression> parseArgumentos() {
+
+        expect("LPAREN");
+
+        List<Expression> argumentos = peek().getTipo().equals("RPAREN")
+                ? List.of()
+                : lista(this::parseExpresion);
+
+        expect("RPAREN");
+
+        return argumentos;
+    }
+
+
+    // =====================================
+    // PROGRAMAS
+    // =====================================
+
+    private Routine parseRutina(String paquete) {
+
+        boolean funcion = palabra(peek()).equals("FUNCTION");
+
+        if (!funcion && !esPalabra("PROCEDURE")) {
+            throw error("Se esperaba FUNCTION o PROCEDURE pero se encontró " + palabra(peek()));
+        }
+
+        advance();
+
+        String nombre = identificador();
+
+        Set<String> deSalida = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+
+        expect("LPAREN");
+        List<Column> parametros = peek().getTipo().equals("RPAREN")
+                ? List.of()
+                : lista(() -> parseParametro(deSalida));
+        expect("RPAREN");
+
+        if (funcion && !deSalida.isEmpty()) {
+            throw error("Una función no puede tener parámetros OUT");
+        }
+
+        String tipoRetorno = null;
+
+        if (funcion) {
+            expectPalabra("RETURNS");
+            tipoRetorno = parseTipo();
+        }
+
+        avanzarSiPalabra("AS");
+
+        return new Routine(paquete, nombre, parametros, deSalida, tipoRetorno, parseCuerpo());
+    }
+
+
+    private Column parseParametro(Set<String> deSalida) {
+
+        // "out INT" es un parámetro normal que se llama out
+        boolean salida = esPalabra("OUT") && tokens.get(posicion + 1).getTipo().equals("IDENTIFIER")
+                && !Set.of("COMMA", "RPAREN").contains(tokens.get(posicion + 2).getTipo());
+
+        if (salida) {
+            advance();
+        }
+
+        Column parametro = parseColumna();
+
+        if (salida) {
+            deSalida.add(parametro.getNombre());
+        }
+
+        return parametro;
+    }
+
+
+    private CreateObject parseCreatePackage(boolean reemplazar) {
+
+        expectPalabra("PACKAGE");
+
+        String nombre = identificador();
+
+        expectPalabra("AS");
+
+        List<Routine> rutinas = new ArrayList<>();
+
+        do {
+            rutinas.add(parseRutina(nombre));
+            expect("SEMICOLON");
+        } while (!esPalabra("END"));
+
+        advance();
+
+        return new CreateObject.CreatePackage(reemplazar, nombre, rutinas);
+    }
+
+
+    private CreateObject parseCreateTrigger(boolean reemplazar) {
+
+        expectPalabra("TRIGGER");
+
+        String nombre = identificador();
+        boolean antes = avanzarSiPalabra("BEFORE");
+
+        if (!antes) {
+            expectPalabra("AFTER");
+        }
+
+        Privilege evento = parsePrivilegio();
+
+        if (evento == Privilege.SELECT || evento == Privilege.REFERENCES) {
+            throw error("Un trigger solo puede ser de INSERT, UPDATE o DELETE");
+        }
+
+        expectPalabra("ON");
+
+        String tableName = identificador();
+
+        return new CreateObject.CreateTrigger(reemplazar, nombre, antes, evento, tableName, parseCuerpo());
+    }
+
+
+    private List<Statement> parseCuerpo() {
+
+        expectPalabra("BEGIN");
+        List<Statement> cuerpo = parseBloque();
+        expectPalabra("END");
+
+        return cuerpo;
+    }
+
+
+    // Hasta END, ELSE o ELSEIF, sin consumirlo
+    private List<Statement> parseBloque() {
+
+        List<Statement> instrucciones = new ArrayList<>();
+
+        while (!esPalabra("END") && !esPalabra("ELSE") && !esPalabra("ELSEIF")) {
+            instrucciones.add(anidado(this::parseInstruccion));
+            expect("SEMICOLON");
+        }
+
+        return instrucciones;
+    }
+
+
+    private Statement parseInstruccion() {
+
+        // Cada instrucción tiene su propio límite de operaciones
+        int externas = operaciones;
+        operaciones = 0;
+
+        try {
+            return switch (palabra(peek())) {
+                case "DECLARE" -> parseDeclare();
+                case "SET" -> parseAssign();
+                case "IF" -> parseIf();
+                case "WHILE" -> parseWhile();
+                case "FOR" -> parseFor();
+                case "OPEN" -> {
+                    advance();
+                    yield new Control.Open(identificador());
+                }
+                case "FETCH" -> parseFetch();
+                case "CLOSE" -> {
+                    advance();
+                    yield new Control.Close(identificador());
+                }
+                case "RETURN" -> {
+                    advance();
+                    yield new Control.Return(peek().getTipo().equals("SEMICOLON") ? null : parseExpresion());
+                }
+                case "RAISE" -> {
+                    advance();
+                    yield new Control.Raise(parseExpresion());
+                }
+                default -> parseDatos();
+            };
+        } finally {
+            operaciones = externas;
+        }
+    }
+
+
+    private Statement parseDeclare() {
+
+        advance();
+
+        String nombre = identificador();
+
+        if (avanzarSiPalabra("CURSOR")) {
+            expectPalabra("FOR");
+            return new Control.DeclareCursor(nombre, parseSelect());
+        }
+
+        String tipo = parseTipo();
+
+        return new Control.Declare(nombre, tipo, avanzarSi("EQUALS") ? parseExpresion() : new Expression.Literal(null));
+    }
+
+
+    private Statement parseAssign() {
+
+        advance();
+
+        Expression.Nombre destino = parseNombre(identificador());
+
+        expect("EQUALS");
+
+        return new Control.Assign(destino, parseExpresion());
+    }
+
+
+    // Se llama con IF o ELSEIF en la posición actual
+    private Statement parseIf() {
+
+        advance();
+
+        Expression condicion = parseExpresion();
+
+        expectPalabra("THEN");
+
+        List<Statement> si = parseBloque();
+
+        if (esPalabra("ELSEIF")) {
+            return new Control.If(condicion, si, List.of(anidado(this::parseIf)));
+        }
+
+        List<Statement> no = avanzarSiPalabra("ELSE") ? parseBloque() : List.of();
+
+        expectPalabra("END");
+        expectPalabra("IF");
+
+        return new Control.If(condicion, si, no);
+    }
+
+
+    private Statement parseWhile() {
+
+        advance();
+
+        Expression condicion = parseExpresion();
+
+        expectPalabra("DO");
+        List<Statement> cuerpo = parseBloque();
+        expectPalabra("END");
+        expectPalabra("WHILE");
+
+        return new Control.While(condicion, cuerpo);
+    }
+
+
+    private Statement parseFor() {
+
+        advance();
+
+        String fila = identificador();
+
+        expectPalabra("IN");
+        expect("LPAREN");
+        Select select = parseSelect();
+        expect("RPAREN");
+        expectPalabra("DO");
+        List<Statement> cuerpo = parseBloque();
+        expectPalabra("END");
+        expectPalabra("FOR");
+
+        return new Control.For(fila, select, cuerpo);
+    }
+
+
+    private Statement parseFetch() {
+
+        advance();
+
+        String cursor = identificador();
+
+        expect("INTO");
+
+        return new Control.Fetch(cursor, lista(() -> parseNombre(identificador())));
+    }
+
+
+    private <T> T anidado(Supplier<T> interior) {
+
+        if (++profundidad > MAX_NIVELES) {
+            throw error("Hay más de " + MAX_NIVELES + " niveles anidados");
+        }
+
+        T resultado = interior.get();
+        profundidad--;
+
+        return resultado;
+    }
+
+
+    // =====================================
+    // EXPRESIONES, de menor a mayor precedencia
+    // =====================================
+
+    private Expression parseExpresion() {
+
+        Expression expresion = parseAnd();
+
+        while (avanzarSi("OR")) {
+            expresion = binaria("OR", expresion, parseAnd());
+        }
+
+        return expresion;
+    }
+
+
+    private Expression parseAnd() {
+
+        Expression expresion = parseNot();
+
+        while (avanzarSi("AND")) {
+            expresion = binaria("AND", expresion, parseNot());
+        }
+
+        return expresion;
+    }
+
+
+    private Expression parseNot() {
+
+        if (avanzarSi("NOT")) {
+            contar();
+            return new Expression.Negacion(anidado(this::parseNot));
+        }
+
+        return parseComparacion();
+    }
+
+
+    private Expression parseComparacion() {
+
+        Expression izquierda = parseSuma();
+
+        // IN y LIKE no son palabras reservadas: el resto se compara por el tipo del token
+        switch (esPalabra("IN") || esPalabra("LIKE") ? "IN" : peek().getTipo()) {
+
+            case "EQUALS", "OPERATOR" -> {
+                String operador = advance().getValor();
+                return binaria(operador.equals("<>") ? "!=" : operador, izquierda, parseSuma());
+            }
+
+            case "IS" -> {
+                advance();
+                boolean negado = avanzarSi("NOT");
+                expect("NULL");
+                return negar(negado, new Expression.EsNulo(izquierda));
+            }
+
+            case "NOT", "IN" -> {
+                boolean negado = avanzarSi("NOT");
+
+                if (avanzarSiPalabra("LIKE")) {
+                    return negar(negado, binaria("LIKE", izquierda, parseSuma()));
+                }
+
+                expectPalabra("IN");
+                return negar(negado, parseIn(izquierda));
+            }
+
+            default -> {
+                return izquierda;
+            }
+        }
+    }
+
+
+    private Expression parseIn(Expression izquierda) {
+
+        contar();
+        expect("LPAREN");
+
+        Expression resultado = peek().getTipo().equals("SELECT")
+                ? new Expression.EnSubconsulta(izquierda, anidado(this::parseSelect))
+                : new Expression.EnLista(izquierda, anidado(() -> lista(this::parseExpresion)));
+
+        expect("RPAREN");
+
+        return resultado;
+    }
+
+
+    private static Expression negar(boolean negado, Expression expresion) {
+        return negado ? new Expression.Negacion(expresion) : expresion;
+    }
+
+
+    private Expression parseSuma() {
+
+        Expression expresion = parseProducto();
+
+        while (peek().getTipo().equals("PLUS") || peek().getTipo().equals("MINUS")
+                || peek().getTipo().equals("CONCAT")) {
+            expresion = binaria(advance().getValor(), expresion, parseProducto());
+        }
+
+        return expresion;
+    }
+
+
+    private Expression parseProducto() {
+
+        Expression expresion = parseUnario();
+
+        while (peek().getTipo().equals("STAR") || peek().getTipo().equals("SLASH")) {
+            expresion = binaria(advance().getValor(), expresion, parseUnario());
+        }
+
+        return expresion;
+    }
+
+
+    private Expression parseUnario() {
+
+        if (!avanzarSi("MINUS")) {
+            return parseSufijos(parsePrimario());
+        }
+
+        // El número se lee con su signo: -2147483648 es INT, 2147483648 no
+        if (Set.of("NUMBER", "DECIMAL", "FLOAT").contains(peek().getTipo())) {
+            return new Expression.Literal(numero("-" + advance().getValor()));
+        }
+
+        contar();
+
+        return new Expression.Binaria("-", new Expression.Literal(0), anidado(this::parseUnario));
+    }
+
+
+    // json -> 'campo', json ->> 0 y fecha AT TIME ZONE 'zona'
+    private Expression parseSufijos(Expression expresion) {
+
+        while (true) {
+
+            if (peek().getTipo().equals("ARROW")) {
+
+                String operador = advance().getValor();
+
+                expresion = binaria(operador, expresion,
+                        peek().getTipo().equals("MINUS") ? parseUnario() : parsePrimario());
+
+            } else if (esPalabra("AT") && palabra(tokens.get(posicion + 1)).equals("TIME")) {
+
+                advance();
+                advance();
+                expectPalabra("ZONE");
+                contar();
+                expresion = new Expression.Llamada("AT TIME ZONE", List.of(expresion, parsePrimario()));
+
+            } else {
+                return expresion;
+            }
+        }
+    }
+
+
+    // DATE '...', JSON '...' y, en hexadecimal, X'...'. null si no es un valor de esos
+    private Expression parseValorConTipo() {
+
+        if (!tokens.get(posicion + 1).getTipo().equals("STRING")) {
+            return null;
+        }
+
+        String nombre = palabra(peek());
+        String tipo = nombre.equals("X") ? "BLOB" : Tipos.porNombre(nombre);
+
+        if (tipo == null) {
+            return null;
+        }
+
+        advance();
+
+        return new Expression.Conversion(
+                new Expression.Literal((nombre.equals("X") ? "\\x" : "") + advance().getValor()), tipo
+        );
+    }
+
+
+    private Expression parsePrimario() {
+
+        switch (peek().getTipo()) {
+
+            case "NUMBER", "DECIMAL", "FLOAT" -> {
+                return new Expression.Literal(numero(advance().getValor()));
+            }
+
+            case "STRING" -> {
+                return new Expression.Literal(advance().getValor());
+            }
+
+            case "NULL" -> {
+                advance();
+                return new Expression.Literal(null);
+            }
+
+            case "LPAREN" -> {
+
+                advance();
+                contar();
+
+                Expression expresion = peek().getTipo().equals("SELECT")
+                        ? new Expression.Subconsulta(anidado(this::parseSelect))
+                        : anidado(this::parseExpresion);
+
+                expect("RPAREN");
+
+                return expresion;
+            }
+
+            default -> {
+
+                if (!peek().getTipo().equals("IDENTIFIER")) {
+                    throw error("Se esperaba un valor pero se encontró " + peek().getTipo());
+                }
+
+                Expression valor = parseValorConTipo();
+
+                if (valor != null) {
+                    return valor;
+                }
+
+                String nombre = identificador();
+                boolean suelto = !peek().getTipo().equals("LPAREN") && !peek().getTipo().equals("DOT");
+
+                if (suelto && (nombre.equalsIgnoreCase("TRUE") || nombre.equalsIgnoreCase("FALSE"))) {
+                    return new Expression.Literal(Boolean.valueOf(nombre));
+                }
+
+                if (suelto && Set.of("CURRENT_DATE", "CURRENT_TIMESTAMP").contains(nombre.toUpperCase(Locale.ROOT))) {
+                    return new Expression.Llamada(nombre, List.of());
+                }
+
+                if (nombre.equalsIgnoreCase("CAST") && peek().getTipo().equals("LPAREN")) {
+
+                    advance();
+                    contar();
+                    Expression expresion = anidado(this::parseExpresion);
+                    expectPalabra("AS");
+                    String tipo = parseTipo();
+                    expect("RPAREN");
+
+                    return new Expression.Conversion(expresion, tipo);
+                }
+
+                if (nombre.equalsIgnoreCase("EXISTS") && peek().getTipo().equals("LPAREN")) {
+
+                    advance();
+                    contar();
+                    Select select = anidado(this::parseSelect);
+                    expect("RPAREN");
+
+                    return new Expression.Existe(select);
+                }
+
+                Expression.Nombre referencia = parseNombre(nombre);
+
+                if (!peek().getTipo().equals("LPAREN")) {
+                    return referencia;
+                }
+
+                contar();
+
+                if (referencia.calificador() == null && AGREGADOS.contains(nombre.toUpperCase(Locale.ROOT))) {
+                    return parseAgregado(nombre.toUpperCase(Locale.ROOT));
+                }
+
+                return new Expression.Llamada(
+                        referencia.calificador() == null
+                                ? referencia.nombre()
+                                : referencia.calificador() + "." + referencia.nombre(),
+                        anidado(this::parseArgumentos)
+                );
+            }
+        }
+    }
+
+
+    private Expression parseAgregado(String funcion) {
+
+        expect("LPAREN");
+
+        Expression argumento = funcion.equals("COUNT") && avanzarSi("STAR")
+                ? null
+                : anidado(this::parseExpresion);
+
+        expect("RPAREN");
+
+        return new Expression.Agregado(funcion, argumento);
+    }
+
+
+    private Expression.Nombre parseNombre(String primero) {
+        return avanzarSi("DOT")
+                ? new Expression.Nombre(primero, identificador())
+                : new Expression.Nombre(null, primero);
+    }
+
+
+    private Expression binaria(String operador, Expression izquierda, Expression derecha) {
+        contar();
+        return new Expression.Binaria(operador, izquierda, derecha);
+    }
+
+
+    private void contar() {
+        if (++operaciones > MAX_OPERACIONES) {
+            throw error("La instrucción supera las " + MAX_OPERACIONES + " operaciones y paréntesis");
+        }
+    }
+
+
+    // INT si cabe; si no, DECIMAL, o FLOAT si lleva exponente
+    private Object numero(String numero) {
+        try {
+            return Integer.valueOf(numero);
+        } catch (NumberFormatException e) {
+            return Tipos.convertir(numero, numero.toUpperCase(Locale.ROOT).contains("E") ? "FLOAT" : "DECIMAL", null);
+        }
+    }
+}

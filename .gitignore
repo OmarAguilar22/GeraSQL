@@ -1,0 +1,17 @@
+target/
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+*.db
+*.db-wal
+*.log
+.env
+
+# Llaves del servidor: con ellas se puede leer la base
+llave
+llave.*
+*.red
+*.testigo

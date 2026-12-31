@@ -1,0 +1,936 @@
+package com.gerasql.storage;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+// Archivo: el bloque 0 es el encabezado de Cifrado y la página N está cifrada en el bloque N + 1.
+// Página 0: firma, nextFreePageId y el principio del Catalog.
+//
+// Cada commit añade sus páginas al WAL y el archivo no se toca hasta aplicarlo. Mientras tanto conviven varias
+// versiones de una página: quien lee usa una foto de lo confirmado y nunca espera a quien escribe.
+// Solo escribe un hilo a la vez; las instantáneas y confirmar se pueden usar desde cualquiera
+public final class Pager implements Paginas, AutoCloseable {
+
+    // Ranura del servidor. Ningún usuario se puede llamar así
+    public static final String SERVIDOR = "#SERVIDOR";
+
+    private static final int FIRMA = 0x47535131; // "GSQ1"
+
+    private final Path ruta;
+    private final RandomAccessFile archivo;
+    private Wal wal;
+
+    // Transacción del WAL sin aplicar: hasta iniciar sesión no se sabe si es auténtica
+    private Map<Integer, byte[]> pendientes = Map.of();
+
+    // Tras un error de escritura, la memoria y el disco pueden no coincidir
+    private volatile boolean fallido;
+
+    // Contenido de cada página al empezar la instrucción; null si no tenía cambios sin confirmar
+    private Map<Integer, byte[]> marca;
+
+    private Cifrado cifrado = new Cifrado();
+
+    // Cifrado antes de cambiar las ranuras o la clave; null si no hay cambios sin confirmar
+    private Cifrado anterior;
+
+    // Resumen de todas las páginas, para el sello
+    private Merkle merkle = new Merkle(List.of());
+
+    // null si no se usa
+    private final Testigo testigo;
+
+    // Páginas que modificó la transacción en curso
+    // shortcut: una transacción debe caber en memoria, escribirlas antes al WAL cuando alguna no quepa
+    private final TreeMap<Integer, Page> sucias = new TreeMap<>();
+
+    // Versión de una página que está en el WAL. commit crece con cada transacción; el archivo es el 0
+    private record Version(long commit, long posicion, Cifrado cifrado, Version anterior) {
+    }
+
+    private final Map<Integer, Version> versiones = new ConcurrentHashMap<>();
+    private volatile Cifrado cifradoArchivo;
+
+    // Se toma para escribir solo al pasar el WAL al archivo
+    private final ReentrantReadWriteLock aplicacion = new ReentrantReadWriteLock();
+
+    // Páginas descifradas, de la usada hace más tiempo a la más reciente
+    private record Clave(int pageId, long commit) {
+    }
+
+    // Un cuarto de la memoria. Se puede cambiar en las pruebas
+    static int maxCache = (int) Math.clamp(Runtime.getRuntime().maxMemory() / 4 / (Page.SIZE + 200), 256, 4_000_000);
+
+    private volatile Map<Clave, Page> cache = nuevaCache();
+
+    // El WAL se aplica al archivo al pasar de este tamaño
+    private static final long MAX_WAL = 16L << 20;
+    private long siguienteAplicacion = MAX_WAL;
+
+    // Tras cambiar la clave o el formato conviene no dejar lo anterior en el archivo
+    private boolean aplicarYa;
+
+    // Lo último que se escribió en el WAL, y lo último que ya sobrevive a un corte de luz
+    private record Confirmado(long commit, long catalogo, long contador, byte[] sello) {
+    }
+
+    private volatile Confirmado escrito = new Confirmado(0, 0, 0, null);
+    private volatile Confirmado durable = escrito;
+    private boolean cambioCatalogo;
+
+    private final Object disco = new Object();
+
+    // Cuántas instantáneas hay abiertas de cada commit
+    private final TreeMap<Long, Integer> instantaneas = new TreeMap<>();
+
+    public Pager(Path ruta, Path testigo) {
+
+        this.ruta = ruta;
+        try {
+
+            archivo = abrirPrivado(ruta);
+
+            try {
+                abrir();
+                this.testigo = testigo == null ? null : new Testigo(testigo);
+            } catch (IOException | RuntimeException e) {
+                cerrarArchivos();
+                throw e;
+            }
+
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo abrir " + ruta + ": " + e.getMessage(), e);
+        }
+    }
+
+    // Solo el dueño puede leer los archivos nuevos. En Windows se heredan los permisos de la carpeta
+    static RandomAccessFile abrirPrivado(Path ruta) throws IOException {
+
+        if (!Files.exists(ruta)) {
+            crearPrivado(ruta);
+        }
+
+        return new RandomAccessFile(ruta.toFile(), "rw");
+    }
+
+    private static final Set<PosixFilePermission> SOLO_DUENO = PosixFilePermissions.fromString("rw-------");
+
+    private static boolean esPosix() {
+        return FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    }
+
+    private static void crearPrivado(Path ruta) throws IOException {
+        if (esPosix()) {
+            Files.createFile(ruta, PosixFilePermissions.asFileAttribute(SOLO_DUENO));
+        } else {
+            Files.createFile(ruta);
+        }
+    }
+
+    private void abrir() throws IOException {
+
+        // Dos procesos escribiendo a la vez corromperían el archivo
+        if (archivo.getChannel().tryLock() == null) {
+            throw new IllegalStateException("La base de datos está en uso: " + ruta);
+        }
+
+        wal = new Wal(ruta);
+
+        pendientes = wal.recuperar();
+
+        boolean sinCifrar = pendientes.values().stream().anyMatch(b -> b.length == Page.SIZE);
+
+        if (pendientes.isEmpty() || sinCifrar) {
+
+            // En la versión sin cifrar no hay clave con la que comprobar nada
+            if (sinCifrar && !estaCifrado()) {
+                aplicar(pendientes);
+            }
+
+            pendientes = Map.of();
+            wal.vaciar();
+        }
+
+        if (archivo.length() > 0 && !estaCifrado() && !esVersionSinCifrar() && !pendientes.containsKey(0)) {
+            throw new IllegalStateException("No es una base de datos GeraSQL: " + ruta);
+        }
+
+        if (pendientes.containsKey(0)) {
+
+            try {
+                cifrado.cargar(pendientes.get(0));
+                return;
+            } catch (IllegalStateException e) {
+
+                if (!estaCifrado()) {
+                    throw e;
+                }
+
+                // Nadie con la clave pudo escribirlo
+                pendientes = Map.of();
+                wal.vaciar();
+            }
+        }
+
+        cifrado = new Cifrado();
+
+        if (estaCifrado()) {
+            cifrado.cargar(leerBloque(0));
+        }
+    }
+
+    private boolean estaCifrado() throws IOException {
+        return archivo.length() >= 2 * Cifrado.BLOQUE && Cifrado.esFirma(firma());
+    }
+
+    private boolean esVersionSinCifrar() throws IOException {
+        return archivo.length() >= Page.SIZE && archivo.length() % Page.SIZE == 0 && firma() == FIRMA;
+    }
+
+    private int firma() throws IOException {
+        archivo.seek(0);
+        return archivo.readInt();
+    }
+
+    private byte[] leerBloque(int id) throws IOException {
+        return leer(archivo.getChannel(), (long) id * Cifrado.BLOQUE, Cifrado.BLOQUE);
+    }
+
+    // Varios hilos pueden leer a la vez: no usa la posición del archivo
+    static byte[] leer(FileChannel canal, long posicion, int cantidad) throws IOException {
+
+        ByteBuffer destino = ByteBuffer.allocate(cantidad);
+
+        while (destino.hasRemaining()) {
+            if (canal.read(destino, posicion + destino.position()) == -1) {
+                throw new EOFException("El archivo termina antes de lo esperado");
+            }
+        }
+
+        return destino.array();
+    }
+
+    // true si es una base nueva, o de la versión sin cifrar: hay que llamar a inicializar
+    public boolean sinUsuarios() {
+        return cifrado.sinRanuras();
+    }
+
+    // Prepara la primera transacción cifrada; quien llama debe confirmarla con commit.
+    // Devuelve la ruta del respaldo sin cifrar, o null si la base es nueva
+    public Path inicializar(String usuario, char[] password) {
+
+        if (!sinUsuarios()) {
+            throw new IllegalStateException("La base de datos ya tiene usuarios");
+        }
+
+        modificarCifrado();
+        cifrado.nuevaLlave();
+        cifrado.ponerRanura(usuario, password);
+
+        try {
+
+            if (archivo.length() > 0) {
+                convertir();
+                return respaldoSinCifrar();
+            }
+
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo convertir la base de datos: " + e.getMessage(), e);
+        }
+
+        Page catalogo = new Page(new byte[Page.SIZE]);
+
+        catalogo.getDatos().putInt(0, FIRMA).putInt(4, 1);
+        sucias.put(0, catalogo);
+
+        return null;
+    }
+
+    // Copia de la base original que se conserva al cifrarla
+    private Path respaldoSinCifrar() {
+        return Path.of(ruta + ".sin-cifrar.db");
+    }
+
+    // Copia el archivo antes de pasar al formato actual; quien llama debe confirmarlo con commit.
+    // Devuelve la ruta de la copia
+    public Path actualizarFormato() {
+
+        Path copia = Path.of(ruta + switch (cifrado.firma()) {
+            case Cifrado.FIRMA_V2 -> ".v2.db";
+            case Cifrado.FIRMA_V3 -> ".v3.db";
+            default -> ".v4.db";
+        });
+
+        try {
+            byte[] contenido = new byte[Math.toIntExact(archivo.length())];
+            archivo.seek(0);
+            archivo.readFully(contenido);
+            respaldar(copia, contenido);
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo actualizar el formato: " + e.getMessage(), e);
+        }
+
+        modificarCifrado();
+
+        return copia;
+    }
+
+    private static void respaldar(Path destino, byte[] contenido) throws IOException {
+
+        // Puede existir ya si un intento anterior se interrumpió
+        if (!Files.exists(destino)) {
+            crearPrivado(destino);
+            Files.write(destino, contenido, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
+        } else if (!Arrays.equals(Files.readAllBytes(destino), contenido)) {
+            throw new IOException("ya existe otro archivo " + destino);
+        }
+    }
+
+    private void convertir() throws IOException {
+
+        byte[] original = new byte[Math.toIntExact(archivo.length())];
+
+        archivo.seek(0);
+        archivo.readFully(original);
+
+        respaldar(respaldoSinCifrar(), original);
+
+        if (esPosix()) {
+            Files.setPosixFilePermissions(ruta, SOLO_DUENO);
+        }
+
+        for (int id = 0; id < original.length / Page.SIZE; id++) {
+            Page pagina = new Page(Arrays.copyOfRange(original, id * Page.SIZE, (id + 1) * Page.SIZE));
+            sucias.put(id, pagina);
+        }
+    }
+
+    // Además, termina lo que un cierre inesperado dejó confirmado pero sin aplicar
+    public boolean desbloquear(String usuario, char[] password) {
+
+        try {
+
+            if (!pendientes.containsKey(0) && cifrado.firma() != Cifrado.FIRMA && cifrado.firma() != Cifrado.FIRMA_V4) {
+
+                if (!pendientes.isEmpty()) {
+                    throw new IllegalStateException(
+                            "Quedó una transacción a medias: abre la base una vez con la versión anterior del programa"
+                    );
+                }
+
+                // Los formatos anteriores no tienen sello
+                if (!cifrado.desbloquear(usuario, password)) {
+                    return false;
+                }
+
+                merkle = new Merkle(calcularHuellas(Map.of()));
+                abierto();
+                return true;
+            }
+
+            if (pendientes.containsKey(0)) {
+
+                if (cifrado.desbloquear(usuario, password) && comprobarSello(cifrado, pendientes)) {
+                    aplicar(pendientes);
+                    descartarPendientes();
+                    abierto();
+                    return true;
+                }
+
+                if (!estaCifrado()) {
+                    return false;
+                }
+            }
+
+            Cifrado actual = new Cifrado();
+            actual.cargar(leerBloque(0));
+
+            if (!actual.desbloquear(usuario, password)) {
+                return false;
+            }
+
+            if (pendientes.containsKey(0)) {
+
+                cifrado.usarLlaveDe(actual);
+
+                // El WAL es auténtico y trae otra contraseña: esta ya no sirve
+                if (comprobarSello(cifrado, pendientes)) {
+                    return false;
+                }
+
+                // El servidor pudo cambiar la clave maestra: solo él puede saber si el WAL es auténtico
+                boolean delServidor = !usuario.equals(SERVIDOR)
+                        && (cifrado.ranura(SERVIDOR) != null || actual.ranura(SERVIDOR) != null);
+
+                if (delServidor || actual.firma() != Cifrado.FIRMA && actual.firma() != Cifrado.FIRMA_V4) {
+                    throw new IllegalStateException(
+                            "Quedó una transacción a medias: inicia el servidor para terminarla"
+                    );
+                }
+            }
+
+            if (!comprobarSello(actual, Map.of())) {
+                throw new IllegalStateException(
+                        "El archivo está dañado o fue alterado: hay partes que no son de la última transacción"
+                );
+            }
+
+            cifrado = actual;
+            descartarPendientes();
+            abierto();
+
+            return true;
+
+        } catch (IOException e) {
+            fallido = true;
+            throw new UncheckedIOException("No se pudo leer el archivo: " + e.getMessage(), e);
+        }
+    }
+
+    private void descartarPendientes() throws IOException {
+        pendientes = Map.of();
+        wal.vaciar();
+    }
+
+    // Comprueba cómo quedaría el archivo tras aplicar nuevos
+    private boolean comprobarSello(Cifrado llave, Map<Integer, byte[]> nuevos) throws IOException {
+
+        // Con un número de página imposible no se intenta siquiera
+        if (nuevos.keySet().stream().anyMatch(id -> id > archivoBloques() + nuevos.size())) {
+            return false;
+        }
+
+        List<byte[]> huellas = calcularHuellas(nuevos);
+        Merkle calculado = new Merkle(huellas);
+
+        if (!llave.selloValido(llave.firma() == Cifrado.FIRMA ? List.of(calculado.raiz()) : huellas)) {
+            return false;
+        }
+
+        merkle = calculado;
+        return true;
+    }
+
+    private long archivoBloques() {
+        try {
+            return archivo.length() / Cifrado.BLOQUE;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    // La de cada página, en orden. Si falta alguna, el sello no coincidirá
+    private List<byte[]> calcularHuellas(Map<Integer, byte[]> nuevos) throws IOException {
+
+        List<byte[]> calculadas = new ArrayList<>();
+        long bloques = Math.max(archivoBloques(), nuevos.keySet().stream().mapToInt(id -> id + 1).max().orElse(0));
+
+        for (int id = 1; id < bloques; id++) {
+            byte[] bloque = nuevos.get(id);
+            calculadas.add(bloque == null && id >= archivoBloques() ? new byte[0]
+                    : Cifrado.huella(bloque == null ? leerBloque(id) : bloque));
+        }
+
+        return calculadas;
+    }
+
+    private void abierto() throws IOException {
+
+        cifradoArchivo = cifrado;
+
+        // Los formatos sin sello tampoco tienen contador
+        boolean conSello = cifrado.firma() == Cifrado.FIRMA || cifrado.firma() == Cifrado.FIRMA_V4;
+
+        escrito = new Confirmado(0, 0, conSello ? cifrado.contador() : 0, conSello ? cifrado.sello() : null);
+        durable = escrito;
+
+        if (testigo != null && conSello) {
+            testigo.comprobar(cifrado.contador(), cifrado.sello());
+        }
+    }
+
+    // Guarda un secreto en un archivo que solo puede leer su dueño
+    public static void guardarSecreto(Path destino, String secreto) throws IOException {
+        Files.deleteIfExists(destino);
+        crearPrivado(destino);
+        Files.writeString(destino, secreto, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
+    }
+
+    // Las versiones que ya existen siguen usando el objeto anterior, con su clave
+    private void modificarCifrado() {
+        if (anterior == null) {
+            anterior = cifrado;
+            cifrado = cifrado.copia();
+        }
+        aplicarYa = true;
+    }
+
+    // null si no tiene
+    public Credencial ranura(String nombre) {
+        return cifrado.ranura(nombre);
+    }
+
+    public void ponerRanura(String nombre, char[] password) {
+        modificarCifrado();
+        cifrado.ponerRanura(nombre, password);
+    }
+
+    public void quitarRanura(String nombre) {
+        modificarCifrado();
+        cifrado.quitarRanura(nombre);
+    }
+
+    // Vuelve a cifrar todo con otra clave maestra. Solo queda la ranura indicada
+    public void cambiarLlave(String nombre, char[] password) {
+
+        int paginas = pagina(0).getDatos().getInt(4);
+
+        for (int id = 0; id < paginas; id++) {
+            modificable(id);
+        }
+
+        modificarCifrado();
+        cifrado.nuevaLlave();
+        cifrado.ponerRanura(nombre, password);
+    }
+
+    // Lo que ve la transacción en curso, con sus propios cambios
+    @Override
+    public Page pagina(int pageId) {
+        Page sucia = sucias.get(pageId);
+        return sucia != null ? Page.soloLectura(sucia.bytes()) : leer(pageId, escrito.commit());
+    }
+
+    @Override
+    public Page modificable(int pageId) {
+
+        Page pagina = sucias.get(pageId);
+
+        if (marca != null && !marca.containsKey(pageId)) {
+            marca.put(pageId, pagina == null ? null : pagina.bytes().clone());
+        }
+
+        if (pagina == null) {
+            pagina = new Page(leer(pageId, escrito.commit()).bytes().clone());
+            sucias.put(pageId, pagina);
+        }
+
+        return pagina;
+    }
+
+    // La versión más reciente de la página hasta ese commit
+    private Page leer(int pageId, long commit) {
+
+        if (fallido) {
+            throw new IllegalStateException("Hubo un error de escritura: cierra y vuelve a abrir la base de datos");
+        }
+
+        aplicacion.readLock().lock();
+
+        try {
+
+            Version version = versiones.get(pageId);
+
+            while (version != null && version.commit() > commit) {
+                version = version.anterior();
+            }
+
+            Clave clave = new Clave(pageId, version == null ? 0 : version.commit());
+            Page pagina;
+
+            Map<Clave, Page> actual = cache;
+
+            synchronized (actual) {
+                pagina = actual.get(clave);
+            }
+
+            if (pagina == null) {
+
+                pagina = Page.soloLectura(version == null
+                        ? cifradoArchivo.descifrarPagina(pageId, leerBloque(pageId + 1))
+                        : version.cifrado().descifrarPagina(pageId, wal.leer(version.posicion())));
+
+                guardarEnCache(clave, pagina);
+            }
+
+            return pagina;
+
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo leer la página " + pageId, e);
+        } finally {
+            aplicacion.readLock().unlock();
+        }
+    }
+
+    private void guardarEnCache(Clave clave, Page pagina) {
+        Map<Clave, Page> actual = cache;
+        synchronized (actual) {
+            actual.put(clave, pagina);
+        }
+    }
+
+    private static Map<Clave, Page> nuevaCache() {
+        return new LinkedHashMap<>(1024, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Clave, Page> eldest) {
+                return size() > maxCache;
+            }
+        };
+    }
+
+    // Reserva una página vacía y devuelve su id
+    @Override
+    public int nuevaPagina() {
+
+        Page catalogo = modificable(0);
+        int pageId = catalogo.getDatos().getInt(4);
+
+        Page pagina = new Page(new byte[Page.SIZE]);
+        pagina.inicializar();
+        sucias.put(pageId, pagina);
+
+        if (marca != null) {
+            marca.put(pageId, null);
+        }
+
+        catalogo.getDatos().putInt(4, pageId + 1);
+
+        return pageId;
+    }
+
+    @Override
+    public void catalogoCambiado() {
+        cambioCatalogo = true;
+    }
+
+    // Escribe en el WAL las páginas modificadas, como una sola transacción. Devuelve su número:
+    // no está confirmada hasta llamar a confirmar, que ya no necesita que los demás esperen
+    public long commit() {
+
+        if (sucias.isEmpty() && anterior == null) {
+            return escrito.commit();
+        }
+
+        Map<Integer, byte[]> bloques = new TreeMap<>();
+
+        sucias.forEach((pageId, pagina) -> {
+            byte[] bloque = cifrado.cifrarPagina(pageId, pagina.bytes());
+            bloques.put(pageId + 1, bloque);
+            merkle.poner(pageId, Cifrado.huella(bloque));
+        });
+
+        bloques.put(0, cifrado.sellar(merkle.raiz()));
+
+        long commit = escrito.commit() + 1;
+
+        try {
+
+            wal.agregar(bloques).forEach((id, posicion) -> {
+                if (id > 0) {
+                    versiones.merge(id - 1, new Version(commit, posicion, cifrado, null),
+                            (vieja, nueva) -> new Version(commit, posicion, cifrado, vieja));
+                }
+            });
+
+        } catch (IOException e) {
+            fallido = true;
+            throw new UncheckedIOException("No se pudo escribir en disco: " + e.getMessage(), e);
+        }
+
+        sucias.forEach((pageId, pagina) ->
+                guardarEnCache(new Clave(pageId, commit), Page.soloLectura(pagina.bytes())));
+
+        escrito = new Confirmado(commit, cambioCatalogo ? commit : escrito.catalogo(), cifrado.contador(), cifrado.sello());
+        cambioCatalogo = false;
+        anterior = null;
+        sucias.clear();
+
+        if (aplicarYa || wal.tamano() > siguienteAplicacion) {
+            aplicarWal();
+        }
+
+        return commit;
+    }
+
+    // El número de la última transacción escrita, aunque aún no esté confirmada
+    public long ultimoCommit() {
+        return escrito.commit();
+    }
+
+    // Espera a que la transacción sobreviva a un corte de luz. Una sola escritura sirve a todas las que esperan
+    public void confirmar(long commit) {
+
+        if (durable.commit() >= commit) {
+            return;
+        }
+
+        synchronized (disco) {
+
+            if (durable.commit() >= commit) {
+                return;
+            }
+
+            if (fallido) {
+                throw new IllegalStateException("Hubo un error de escritura: cierra y vuelve a abrir la base de datos");
+            }
+
+            Confirmado ultimo = escrito;
+
+            try {
+
+                wal.sincronizar();
+
+                if (testigo != null) {
+                    testigo.guardar(ultimo.contador(), ultimo.sello());
+                }
+
+            } catch (IOException e) {
+                fallido = true;
+                throw new UncheckedIOException("No se pudo escribir en disco: " + e.getMessage(), e);
+            }
+
+            durable = ultimo;
+        }
+    }
+
+    // Con lecturas constantes nunca habría un momento libre: las nuevas ya ven lo último, así que basta
+    // con que terminen las que empezaron antes. Una muy larga no debe detener las escrituras
+    private boolean esperarLectores() {
+
+        long limite = System.nanoTime() + 200_000_000;
+
+        synchronized (instantaneas) {
+
+            while (!instantaneas.isEmpty() && instantaneas.firstKey() < escrito.commit()) {
+
+                long falta = (limite - System.nanoTime()) / 1_000_000;
+
+                if (falta <= 0) {
+                    return false;
+                }
+
+                try {
+                    instantaneas.wait(falta);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // Pasa el WAL al archivo, si nadie está leyendo una versión anterior. Lo llama quien escribe
+    private void aplicarWal() {
+
+        confirmar(escrito.commit());
+
+        if (!esperarLectores()) {
+            aplicarYa = false;
+            siguienteAplicacion = wal.tamano() + MAX_WAL / 4;
+            return;
+        }
+
+        // Las instantáneas que se abran desde aquí son de este mismo commit: leen lo mismo en los dos sitios
+        try {
+
+            FileChannel canal = archivo.getChannel();
+
+            for (Map.Entry<Integer, Version> pagina : new TreeMap<>(versiones).entrySet()) {
+                escribirBloque(canal, pagina.getKey() + 1, wal.leer(pagina.getValue().posicion()));
+            }
+
+            escribirBloque(canal, 0, cifrado.encabezado());
+            canal.force(true);
+
+            aplicacion.writeLock().lock();
+
+            try {
+
+                Map<Clave, Page> actual = cache;
+
+                synchronized (actual) {
+                    versiones.forEach((pageId, version) -> {
+
+                        Page pagina = actual.remove(new Clave(pageId, version.commit()));
+
+                        actual.remove(new Clave(pageId, 0));
+
+                        if (pagina != null) {
+                            actual.put(new Clave(pageId, 0), pagina);
+                        }
+                    });
+                }
+
+                versiones.clear();
+                cifradoArchivo = cifrado;
+                wal.vaciar();
+
+            } finally {
+                aplicacion.writeLock().unlock();
+            }
+
+        } catch (IOException e) {
+            fallido = true;
+            throw new UncheckedIOException("No se pudo escribir en disco: " + e.getMessage(), e);
+        }
+
+        aplicarYa = false;
+        siguienteAplicacion = MAX_WAL;
+    }
+
+    private static void escribirBloque(FileChannel canal, int id, byte[] bloque) throws IOException {
+
+        ByteBuffer salida = ByteBuffer.wrap(bloque);
+
+        while (salida.hasRemaining()) {
+            canal.write(salida, (long) id * Cifrado.BLOQUE + salida.position());
+        }
+    }
+
+    // Lo confirmado en este momento, aunque después cambie. Hay que cerrarla
+    public final class Instantanea implements Paginas, AutoCloseable {
+
+        private final Confirmado confirmado;
+        private boolean cerrada;
+
+        private Instantanea() {
+            synchronized (instantaneas) {
+                confirmado = durable;
+                instantaneas.merge(confirmado.commit(), 1, Integer::sum);
+            }
+        }
+
+        @Override
+        public Page pagina(int pageId) {
+            return leer(pageId, confirmado.commit());
+        }
+
+        // Cambia solo cuando cambia el catálogo
+        public long versionCatalogo() {
+            return confirmado.catalogo();
+        }
+
+        @Override
+        public void close() {
+
+            if (cerrada) {
+                return;
+            }
+
+            cerrada = true;
+
+            synchronized (instantaneas) {
+                instantaneas.computeIfPresent(confirmado.commit(), (c, n) -> n == 1 ? null : n - 1);
+                instantaneas.notifyAll();
+            }
+        }
+    }
+
+    public Instantanea instantanea() {
+        return new Instantanea();
+    }
+
+    // Empieza una instrucción que se podrá deshacer sin perder el resto de la transacción
+    public void marcar() {
+        marca = new HashMap<>();
+    }
+
+    public void quitarMarca() {
+        marca = null;
+    }
+
+    public void volverAMarca() {
+
+        marca.forEach((pageId, bytes) -> {
+            if (bytes == null) {
+                sucias.remove(pageId);
+            } else {
+                sucias.put(pageId, new Page(bytes));
+            }
+        });
+
+        marca = null;
+    }
+
+    // Tras agotar la pila no se puede confiar en lo que quedó en memoria
+    public void vaciarCache() {
+        cache = nuevaCache();
+    }
+
+    // Vuelve a lo último confirmado
+    public void rollback() {
+
+        sucias.clear();
+        cambioCatalogo = false;
+
+        if (anterior != null) {
+            cifrado = anterior;
+            anterior = null;
+        }
+    }
+
+    public boolean isFallido() {
+        return fallido;
+    }
+
+    private void aplicar(Map<Integer, byte[]> bloques) throws IOException {
+
+        for (Map.Entry<Integer, byte[]> bloque : bloques.entrySet()) {
+            archivo.seek((long) bloque.getKey() * bloque.getValue().length);
+            archivo.write(bloque.getValue());
+        }
+
+        archivo.getChannel().force(true);
+    }
+
+    // Lo que no pasó por commit() se pierde. Si no se puede aplicar el WAL, se hará al volver a abrir
+    @Override
+    public void close() {
+
+        try {
+            if (!fallido && archivo.getChannel().isOpen() && !versiones.isEmpty()) {
+                sucias.clear();
+                aplicarWal();
+            }
+        } finally {
+            cerrar();
+        }
+    }
+
+    private void cerrar() {
+
+        try {
+            cerrarArchivos();
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo cerrar el archivo", e);
+        }
+    }
+
+    // El WAL se cierra primero, mientras el bloqueo del archivo sigue activo
+    private void cerrarArchivos() throws IOException {
+        try (archivo; Wal w = wal; Testigo t = testigo) {
+        }
+    }
+}

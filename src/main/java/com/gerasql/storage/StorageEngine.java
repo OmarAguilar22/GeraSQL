@@ -1,0 +1,529 @@
+package com.gerasql.storage;
+
+import com.gerasql.catalog.Catalog;
+import com.gerasql.catalog.Index;
+import com.gerasql.catalog.TableSchema;
+import com.gerasql.parser.dto.Column;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
+
+public class StorageEngine {
+
+    // Una fila viva y su posición en disco
+    public record Ubicacion(int pageId, int slot, Row fila) {
+    }
+
+    // Páginas con hueco que se prueban antes de añadir una nueva
+    private static final int MAX_INTENTOS = 20;
+
+    // Con menos espacio libre no vale la pena recordarla
+    private static final int HUECO_UTIL = Page.SIZE / 8;
+
+    // Página de un valor que no cabe en su fila: cuántos bytes tiene, la siguiente y los datos
+    private static final int DATOS_FUERA = 12;
+
+    private final Catalog catalog;
+
+    private final Paginas paginas;
+
+    private final ArbolB arbol;
+
+    // Primera página de la tabla -> páginas con hueco y cuánto. Solo son pistas: al insertar se comprueba. Solo en memoria
+    private final Map<Integer, Map<Integer, Integer>> espacioLibre = new HashMap<>();
+
+    // Páginas que esta transacción añadió: si se deshace, dejan de ser de su tabla
+    private final Set<Integer> paginasNuevas = new HashSet<>();
+
+    public StorageEngine(Catalog catalog, Paginas paginas) {
+        this.catalog = catalog;
+        this.paginas = paginas;
+        arbol = new ArbolB(paginas, catalog::tomarPagina, catalog::liberarPagina);
+    }
+
+    // Al terminar una transacción
+    public void terminada() {
+        paginasNuevas.clear();
+    }
+
+    // Tras deshacer cambios. Las páginas nuevas se siguen recordando: puede que la transacción continúe
+    public void descartarMemoria() {
+        espacioLibre.values().forEach(libres -> libres.keySet().removeAll(paginasNuevas));
+    }
+
+    public void eliminarTabla(TableSchema schema) {
+
+        espacioLibre.remove(schema.getFirstPageId());
+        schema.getIndices().forEach(this::eliminarIndice);
+
+        if (schema.getColumnas().stream().anyMatch(c -> Tipos.esVariable(c.getTipo()))) {
+            for (int pageId = schema.getFirstPageId(); pageId != -1; pageId = paginas.pagina(pageId).getNextPageId()) {
+                for (int slot = 0; slot < paginas.pagina(pageId).getNumSlots(); slot++) {
+                    liberarFuera(schema, paginas.pagina(pageId).leer(slot));
+                }
+            }
+        }
+
+        catalog.eliminarTabla(schema);
+    }
+
+    // Filas que tiene la tabla, a partir de sus páginas y de cuántas hay en la primera
+    public long estimarFilas(TableSchema schema) {
+        return Math.max(1, (long) schema.getPaginas() * paginas.pagina(schema.getFirstPageId()).getNumSlots());
+    }
+
+    // =====================================
+    // FILAS
+    // =====================================
+
+    public static void validar(TableSchema schema, List<Object> valores) {
+
+        List<Column> columnas = schema.getColumnas();
+
+        // Verificar cantidad de valores
+        if (valores.size() != columnas.size()) {
+
+            throw new IllegalArgumentException(
+                    "Cantidad incorrecta de valores. Se esperaban "
+                            + columnas.size() + " y se recibieron "
+                            + valores.size()
+            );
+        }
+
+        // Validar tipos
+        for (int k = 0; k < columnas.size(); k++) {
+            validarTipo(columnas.get(k), valores.get(k));
+        }
+    }
+
+    public static void validarTipo(Column columna, Object valor) {
+        if (valor != null && !Tipos.de(valor).equals(columna.getTipo())) {
+            throw new IllegalArgumentException(
+                    "La columna " + columna.getNombre()
+                            + " requiere " + columna.getTipo()
+            );
+        }
+    }
+
+    public static void validarNulos(TableSchema schema, List<Object> valores) {
+        for (int k : schema.getNoNulas()) {
+            if (valores.get(k) == null) {
+                throw new IllegalArgumentException(
+                        "La columna " + schema.getColumnas().get(k).getNombre() + " no admite NULL"
+                );
+            }
+        }
+    }
+
+    public void insertar(TableSchema schema, List<Object> valores) {
+
+        validar(schema, valores);
+        validarNulos(schema, valores);
+
+        schema.getIndices().forEach(indice -> comprobarUnico(schema, indice, valores));
+
+        Ubicacion ubicacion = guardar(schema, valores, -1);
+
+        schema.getIndices().forEach(indice -> indexar(indice, ubicacion));
+    }
+
+    // nuevas tiene los valores de cada ubicación, en el mismo orden
+    public void actualizar(TableSchema schema, List<Ubicacion> ubicaciones, List<List<Object>> nuevas) {
+
+        for (List<Object> valores : nuevas) {
+            validar(schema, valores);
+            validarNulos(schema, valores);
+        }
+
+        // Quitar primero todas las claves que cambian: "SET id = id + 1" no debe chocar consigo mismo
+        for (int i = 0; i < ubicaciones.size(); i++) {
+            for (Index indice : schema.getIndices()) {
+                if (cambia(indice, ubicaciones.get(i), nuevas.get(i))) {
+                    desindexar(indice, ubicaciones.get(i));
+                }
+            }
+        }
+
+        for (int i = 0; i < ubicaciones.size(); i++) {
+
+            Ubicacion vieja = ubicaciones.get(i);
+            List<Object> valores = nuevas.get(i);
+
+            for (Index indice : schema.getIndices()) {
+                if (cambia(indice, vieja, valores)) {
+                    comprobarUnico(schema, indice, valores);
+                }
+            }
+
+            borrar(schema, vieja);
+
+            Ubicacion nueva = guardar(schema, valores, vieja.pageId());
+            boolean movida = nueva.pageId() != vieja.pageId() || nueva.slot() != vieja.slot();
+
+            for (Index indice : schema.getIndices()) {
+                if (cambia(indice, vieja, valores)) {
+                    indexar(indice, nueva);
+                } else if (movida) {
+                    desindexar(indice, vieja);
+                    indexar(indice, nueva);
+                }
+            }
+        }
+    }
+
+    private static boolean cambia(Index indice, Ubicacion vieja, List<Object> valores) {
+        return !clave(indice.columnas(), vieja.fila().getValores()).equals(clave(indice.columnas(), valores));
+    }
+
+    public void eliminar(TableSchema schema, List<Ubicacion> ubicaciones) {
+        for (Ubicacion ubicacion : ubicaciones) {
+            schema.getIndices().forEach(indice -> desindexar(indice, ubicacion));
+            borrar(schema, ubicacion);
+        }
+    }
+
+    private void borrar(TableSchema schema, Ubicacion ubicacion) {
+
+        Page pagina = paginas.modificable(ubicacion.pageId());
+
+        liberarFuera(schema, pagina.leer(ubicacion.slot()));
+        pagina.borrar(ubicacion.slot());
+        anotarEspacio(schema, ubicacion.pageId(), pagina);
+    }
+
+    public List<Ubicacion> recorrer(TableSchema schema) {
+        List<Ubicacion> filas = new ArrayList<>();
+        filas(schema).forEach(filas::add);
+        return filas;
+    }
+
+    // Todas las filas vivas, leyendo una página cada vez
+    public Iterable<Ubicacion> filas(TableSchema schema) {
+        return () -> new Iterator<>() {
+
+            private int pageId = schema.getFirstPageId();
+            private int slot;
+            private Ubicacion siguiente;
+
+            @Override
+            public boolean hasNext() {
+
+                while (siguiente == null && pageId != -1) {
+
+                    Page pagina = paginas.pagina(pageId);
+
+                    if (slot == pagina.getNumSlots()) {
+                        pageId = pagina.getNextPageId();
+                        slot = 0;
+                        continue;
+                    }
+
+                    byte[] bytes = pagina.leer(slot);
+
+                    if (bytes != null) {
+                        siguiente = ubicar(schema, pageId, slot, bytes);
+                    }
+
+                    slot++;
+                }
+
+                return siguiente != null;
+            }
+
+            @Override
+            public Ubicacion next() {
+
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+
+                Ubicacion actual = siguiente;
+                siguiente = null;
+
+                return actual;
+            }
+        };
+    }
+
+    private Ubicacion ubicar(TableSchema schema, int pageId, int slot, byte[] bytes) {
+        return new Ubicacion(pageId, slot, RowSerializer.deserializar(bytes, schema.getColumnas(), this::leerFuera));
+    }
+
+    // Prueba primero en la página preferida (-1 si no hay), luego en la última y en las que tienen hueco,
+    // y si no cabe en ninguna enlaza una nueva
+    private Ubicacion guardar(TableSchema schema, List<Object> valores, int preferida) {
+
+        byte[] fila = RowSerializer.serializar(valores, this::guardarFuera);
+        Set<Integer> candidatas = new LinkedHashSet<>();
+
+        if (preferida != -1) {
+            candidatas.add(preferida);
+        }
+
+        candidatas.add(schema.getLastPageId());
+
+        for (Map.Entry<Integer, Integer> hueco : espacioLibre(schema).entrySet()) {
+
+            if (candidatas.size() > MAX_INTENTOS) {
+                break;
+            }
+
+            if (hueco.getValue() >= Page.espacioRequerido(fila)) {
+                candidatas.add(hueco.getKey());
+            }
+        }
+
+        for (int pageId : candidatas) {
+
+            if (paginas.pagina(pageId).espacioLibre() < Page.espacioRequerido(fila)) {
+                continue;
+            }
+
+            Page pagina = paginas.modificable(pageId);
+            int slot = pagina.insertar(fila);
+
+            anotarEspacio(schema, pageId, pagina);
+
+            return new Ubicacion(pageId, slot, new Row(valores));
+        }
+
+        int pageId = catalog.agregarPagina(schema);
+
+        paginasNuevas.add(pageId);
+
+        return new Ubicacion(pageId, paginas.modificable(pageId).insertar(fila), new Row(valores));
+    }
+
+    private void anotarEspacio(TableSchema schema, int pageId, Page pagina) {
+        if (pagina.espacioLibre() >= HUECO_UTIL) {
+            espacioLibre(schema).put(pageId, pagina.espacioLibre());
+        } else {
+            espacioLibre(schema).remove(pageId);
+        }
+    }
+
+    // Se construye recorriendo la tabla la primera vez que se modifica
+    private Map<Integer, Integer> espacioLibre(TableSchema schema) {
+
+        Map<Integer, Integer> libres = espacioLibre.get(schema.getFirstPageId());
+
+        if (libres == null) {
+
+            libres = new LinkedHashMap<>();
+            espacioLibre.put(schema.getFirstPageId(), libres);
+
+            for (int id = schema.getFirstPageId(); id != -1; id = paginas.pagina(id).getNextPageId()) {
+
+                int libre = paginas.pagina(id).espacioLibre();
+
+                if (libre >= HUECO_UTIL) {
+                    libres.put(id, libre);
+                }
+            }
+        }
+
+        return libres;
+    }
+
+    // =====================================
+    // VALORES QUE NO CABEN EN SU FILA
+    // =====================================
+
+    private int guardarFuera(byte[] valor) {
+
+        int siguiente = -1;
+        int capacidad = Page.SIZE - DATOS_FUERA;
+
+        // Desde el final, para conocer siempre la siguiente
+        for (int inicio = (valor.length - 1) / capacidad * capacidad; inicio >= 0; inicio -= capacidad) {
+
+            int cantidad = Math.min(capacidad, valor.length - inicio);
+            int pageId = catalog.tomarPagina();
+            Page pagina = paginas.modificable(pageId);
+
+            pagina.setNextPageId(siguiente);
+            pagina.getDatos().putInt(0, cantidad).put(DATOS_FUERA, valor, inicio, cantidad);
+            siguiente = pageId;
+        }
+
+        return siguiente;
+    }
+
+    private byte[] leerFuera(int primera) {
+
+        ByteArrayOutputStream valor = new ByteArrayOutputStream();
+
+        for (int id = primera; id != -1; id = paginas.pagina(id).getNextPageId()) {
+            Page pagina = paginas.pagina(id);
+            valor.write(pagina.bytes(), DATOS_FUERA, pagina.getDatos().getInt(0));
+        }
+
+        return valor.toByteArray();
+    }
+
+    // fila es null si el slot está vacío
+    private void liberarFuera(TableSchema schema, byte[] fila) {
+
+        if (fila == null) {
+            return;
+        }
+
+        List<Integer> primeras = new ArrayList<>();
+
+        RowSerializer.deserializar(fila, schema.getColumnas(), primera -> {
+            primeras.add(primera);
+            return new byte[0];
+        });
+
+        for (int primera : primeras) {
+            for (int id = primera; id != -1; ) {
+                int siguiente = paginas.pagina(id).getNextPageId();
+                catalog.liberarPagina(id);
+                id = siguiente;
+            }
+        }
+    }
+
+    // =====================================
+    // ÍNDICES
+    // =====================================
+
+    // clave tiene los valores en el orden de las columnas del índice
+    public List<Ubicacion> buscar(TableSchema schema, Index indice, List<Object> clave) {
+        List<Ubicacion> filas = new ArrayList<>();
+        rango(schema, indice, clave, null, null).forEach(filas::add);
+        return filas;
+    }
+
+    // Filas en el orden del índice cuyas primeras columnas valen iguales y la siguiente está entre desde y hasta,
+    // incluidos; null si no hay límite. Puede devolver alguna de más si un texto es muy largo: hay que comprobarlas
+    public Iterable<Ubicacion> rango(TableSchema schema, Index indice, List<Object> iguales, Object desde, Object hasta) {
+
+        byte[] minimo = codificar(indice, iguales, desde);
+        byte[] maximo = codificar(indice, iguales, hasta);
+
+        return () -> {
+
+            Iterator<byte[]> claves = arbol.rango(indice.raiz(), minimo, maximo);
+
+            return new Iterator<>() {
+
+                @Override
+                public boolean hasNext() {
+                    return claves.hasNext();
+                }
+
+                @Override
+                public Ubicacion next() {
+
+                    byte[] clave = claves.next();
+                    ByteBuffer posicion = ByteBuffer.wrap(clave, clave.length - 6, 6);
+                    int pageId = posicion.getInt();
+                    int slot = posicion.getShort();
+
+                    return ubicar(schema, pageId, slot, paginas.pagina(pageId).leer(slot));
+                }
+            };
+        };
+    }
+
+    // Crea el índice con las filas que ya existan, y comprueba que no tengan claves repetidas
+    public Index crearIndice(TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas) {
+
+        for (int columna : columnas) {
+            if (schema.getColumnas().get(columna).getTipo().equals("JSON")) {
+                throw new IllegalArgumentException("Una columna JSON no puede tener índice ni clave");
+            }
+        }
+
+        Index indice = new Index(nombre, unico, primario, columnas, arbol.crear());
+
+        for (Ubicacion ubicacion : filas(schema)) {
+            comprobarUnico(schema, indice, ubicacion.fila().getValores());
+            indexar(indice, ubicacion);
+        }
+
+        return indice;
+    }
+
+    public void eliminarIndice(Index indice) {
+        arbol.eliminar(indice.raiz());
+    }
+
+    public static List<Object> clave(List<Integer> columnas, List<Object> valores) {
+
+        List<Object> clave = new ArrayList<>();
+
+        for (int columna : columnas) {
+            clave.add(valores.get(columna));
+        }
+
+        return clave;
+    }
+
+    // limite es el de un rango, o null
+    private static byte[] codificar(Index indice, List<Object> valores, Object limite) {
+
+        ByteArrayOutputStream salida = new ByteArrayOutputStream();
+        int maximo = Tipos.maximoClave(indice.columnas().size());
+
+        for (Object valor : valores) {
+            Tipos.escribirClave(salida, valor, maximo, false);
+        }
+
+        if (limite != null) {
+            Tipos.escribirClave(salida, limite, maximo, true);
+        }
+
+        return salida.toByteArray();
+    }
+
+    // La posición al final distingue las filas con la misma clave
+    private static byte[] entrada(Index indice, Ubicacion ubicacion) {
+
+        byte[] clave = codificar(indice, clave(indice.columnas(), ubicacion.fila().getValores()), null);
+
+        return ByteBuffer.allocate(clave.length + 6).put(clave)
+                .putInt(ubicacion.pageId()).putShort((short) ubicacion.slot()).array();
+    }
+
+    private void indexar(Index indice, Ubicacion ubicacion) {
+        arbol.insertar(indice.raiz(), entrada(indice, ubicacion));
+    }
+
+    private void desindexar(Index indice, Ubicacion ubicacion) {
+        arbol.borrar(indice.raiz(), entrada(indice, ubicacion));
+    }
+
+    // Como en SQL, una clave con algún NULL nunca se repite
+    private void comprobarUnico(TableSchema schema, Index indice, List<Object> valores) {
+
+        if (!indice.unico()) {
+            return;
+        }
+
+        List<Object> clave = clave(indice.columnas(), valores);
+
+        if (clave.contains(null)) {
+            return;
+        }
+
+        byte[] buscada = codificar(indice, clave, null);
+
+        if (arbol.rango(indice.raiz(), buscada, buscada).hasNext()) {
+            throw new IllegalArgumentException(
+                    "Valor repetido " + clave + " en " + schema.getTableName() + " (" + indice.nombre() + ")"
+            );
+        }
+    }
+}

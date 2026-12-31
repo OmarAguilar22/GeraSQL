@@ -1,0 +1,216 @@
+package com.gerasql.interprete;
+
+import com.gerasql.catalog.Catalog;
+import com.gerasql.catalog.ForeignKey;
+import com.gerasql.catalog.Index;
+import com.gerasql.catalog.TableSchema;
+import com.gerasql.catalog.User;
+import com.gerasql.parser.app.CreateTable;
+import com.gerasql.parser.dto.Constraint;
+import com.gerasql.parser.dto.Privilege;
+import com.gerasql.storage.StorageEngine;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+
+// Tablas, claves e índices. Si algo falla, quien llama debe deshacer la instrucción
+public class Restricciones {
+
+    private final Catalog catalog;
+    private final StorageEngine storage;
+    private final Rutinas rutinas;
+    private final Interprete interprete;
+
+    public Restricciones(Catalog catalog, StorageEngine storage, Rutinas rutinas, Interprete interprete) {
+        this.catalog = catalog;
+        this.storage = storage;
+        this.rutinas = rutinas;
+        this.interprete = interprete;
+    }
+
+    public void crearTabla(CreateTable create, User usuario) {
+
+        TableSchema schema = new TableSchema(
+                create.tableName().toUpperCase(Locale.ROOT),
+                create.columnas(),
+                usuario.isAdmin() ? null : usuario.getNombre()
+        );
+
+        create.noNulas().forEach(columna -> schema.getNoNulas().add(schema.indiceColumna(columna)));
+        catalog.crearTabla(schema);
+
+        // Las claves foráneas al final: pueden apuntar a la PRIMARY KEY de la misma tabla
+        create.restricciones().stream().filter(Constraint.Index.class::isInstance)
+                .forEach(r -> agregar(schema, r, usuario));
+        create.restricciones().stream().filter(Constraint.ForeignKey.class::isInstance)
+                .forEach(r -> agregar(schema, r, usuario));
+    }
+
+    public void eliminarTabla(TableSchema schema) {
+
+        for (TableSchema otra : catalog.getSchemas().values()) {
+            if (otra != schema && otra.getForaneas().stream().anyMatch(f -> f.tabla().equals(schema.getTableName()))) {
+                throw new IllegalArgumentException(
+                        otra.getTableName() + " tiene una clave foránea hacia " + schema.getTableName()
+                );
+            }
+        }
+
+        rutinas.eliminarTriggers(schema.getTableName());
+        storage.eliminarTabla(schema);
+    }
+
+    public void agregar(TableSchema schema, Constraint restriccion, User usuario) {
+
+        switch (restriccion) {
+            case Constraint.Index indice -> agregarIndice(schema, indice);
+            case Constraint.ForeignKey foranea -> agregarForanea(schema, foranea, usuario);
+        }
+
+        catalog.guardar();
+    }
+
+    private void agregarIndice(TableSchema schema, Constraint.Index definicion) {
+
+        List<Integer> columnas = columnas(schema, definicion.columnas());
+        String nombre = definicion.nombre();
+
+        if (definicion.primario()) {
+
+            if (schema.getIndices().stream().anyMatch(Index::primario)) {
+                throw new IllegalArgumentException(schema.getTableName() + " ya tiene PRIMARY KEY");
+            }
+
+            schema.getNoNulas().addAll(columnas);
+            storage.recorrer(schema).forEach(u -> StorageEngine.validarNulos(schema, u.fila().getValores()));
+            nombre = "PK_" + schema.getTableName();
+
+        } else if (nombre == null) {
+            nombre = nombre("UQ_", schema, columnas);
+        }
+
+        crearIndice(schema, nombre, definicion.unico(), definicion.primario(), columnas);
+    }
+
+    private void crearIndice(
+            TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas
+    ) {
+
+        for (TableSchema otra : catalog.getSchemas().values()) {
+            if (otra.getIndices().stream().anyMatch(i -> i.nombre().equalsIgnoreCase(nombre))) {
+                throw new IllegalArgumentException("Ya existe el índice " + nombre);
+            }
+        }
+
+        schema.getIndices().add(storage.crearIndice(schema, nombre, unico, primario, columnas));
+    }
+
+    // Al convertir una base en la que los índices no estaban en disco
+    public void reconstruirIndices() {
+        for (TableSchema schema : catalog.getSchemas().values()) {
+            schema.getIndices().replaceAll(i ->
+                    storage.crearIndice(schema, i.nombre(), i.unico(), i.primario(), i.columnas()));
+        }
+    }
+
+    private void agregarForanea(TableSchema schema, Constraint.ForeignKey definicion, User usuario) {
+
+        Rutinas.impedirSistema(definicion.tabla());
+
+        // Una clave foránea revela qué valores existen e impide borrarlos
+        if (!usuario.isAdmin() && (!catalog.existeTabla(definicion.tabla())
+                || !catalog.puede(usuario, Privilege.REFERENCES, catalog.buscarTabla(definicion.tabla())))) {
+            throw new SecurityException(
+                    usuario.getNombre() + " no tiene permiso de REFERENCES en " + definicion.tabla()
+            );
+        }
+
+        TableSchema padre = catalog.buscarTabla(definicion.tabla());
+        List<Integer> columnas = columnas(schema, definicion.columnas());
+        List<Integer> referencias = columnas(padre, definicion.referencias());
+
+        if (columnas.size() != referencias.size()) {
+            throw new IllegalArgumentException("La clave foránea y sus referencias deben tener las mismas columnas");
+        }
+
+        for (int k = 0; k < columnas.size(); k++) {
+            if (!schema.getColumnas().get(columnas.get(k)).getTipo()
+                    .equals(padre.getColumnas().get(referencias.get(k)).getTipo())) {
+                throw new IllegalArgumentException("La clave foránea y sus referencias deben ser del mismo tipo");
+            }
+        }
+
+        if (!tieneIndice(padre, referencias, true)) {
+            throw new IllegalArgumentException(
+                    "Las columnas de " + padre.getTableName() + " deben ser PRIMARY KEY o UNIQUE, en el mismo orden"
+            );
+        }
+
+        if (!tieneIndice(schema, columnas, false)) {
+            crearIndice(schema, nombre("FK_", schema, columnas), false, false, columnas);
+        }
+
+        schema.getForaneas().add(new ForeignKey(
+                columnas, padre.getTableName(), referencias, definicion.cascada()
+        ));
+
+        interprete.comprobarForaneas(schema, storage.recorrer(schema).stream().map(u -> u.fila().getValores()).toList());
+    }
+
+    public TableSchema tablaDelIndice(String nombre) {
+        return catalog.getSchemas().values().stream()
+                .filter(s -> s.getIndices().stream().anyMatch(i -> i.nombre().equalsIgnoreCase(nombre)))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("No existe el índice " + nombre));
+    }
+
+    public void eliminarIndice(String nombre) {
+
+        TableSchema schema = tablaDelIndice(nombre);
+        Index indice = schema.getIndices().stream()
+                .filter(i -> i.nombre().equalsIgnoreCase(nombre)).findFirst().orElseThrow();
+
+        if (indice.primario()) {
+            throw new IllegalArgumentException("No se puede eliminar el índice de una PRIMARY KEY");
+        }
+
+        schema.getIndices().remove(indice);
+
+        for (TableSchema tabla : catalog.getSchemas().values()) {
+            for (ForeignKey foranea : tabla.getForaneas()) {
+                if (!tieneIndice(tabla, foranea.columnas(), false)
+                        || !tieneIndice(catalog.buscarTabla(foranea.tabla()), foranea.referencias(), true)) {
+                    throw new IllegalArgumentException("Una clave foránea de " + tabla.getTableName() + " usa este índice");
+                }
+            }
+        }
+
+        storage.eliminarIndice(indice);
+        catalog.guardar();
+    }
+
+    private static boolean tieneIndice(TableSchema schema, List<Integer> columnas, boolean unico) {
+        return schema.getIndices().stream().anyMatch(i -> i.columnas().equals(columnas) && (i.unico() || !unico));
+    }
+
+    private static List<Integer> columnas(TableSchema schema, List<String> nombres) {
+
+        List<Integer> columnas = nombres.stream().map(schema::indiceColumna).toList();
+
+        if (new HashSet<>(columnas).size() != columnas.size()) {
+            throw new IllegalArgumentException("Columna repetida en la clave o el índice");
+        }
+
+        return columnas;
+    }
+
+    private static String nombre(String prefijo, TableSchema schema, List<Integer> columnas) {
+
+        StringBuilder nombre = new StringBuilder(prefijo + schema.getTableName());
+
+        columnas.forEach(k -> nombre.append('_').append(schema.getColumnas().get(k).getNombre().toUpperCase(Locale.ROOT)));
+
+        return nombre.toString();
+    }
+}

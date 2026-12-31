@@ -1,0 +1,860 @@
+package com.gerasql;
+
+import com.gerasql.catalog.Catalog;
+import com.gerasql.catalog.User;
+import com.gerasql.interprete.Exportacion;
+import com.gerasql.interprete.Interprete;
+import com.gerasql.interprete.Jobs;
+import com.gerasql.interprete.Restricciones;
+import com.gerasql.interprete.Rutinas;
+import com.gerasql.lexer.app.Lexer;
+import com.gerasql.parser.app.AlterTable;
+import com.gerasql.parser.app.AlterUser;
+import com.gerasql.parser.app.Call;
+import com.gerasql.parser.app.CreateJob;
+import com.gerasql.parser.app.CreateObject;
+import com.gerasql.parser.app.CreateTable;
+import com.gerasql.parser.app.CreateUser;
+import com.gerasql.parser.app.Delete;
+import com.gerasql.parser.app.DropObject;
+import com.gerasql.parser.app.DropUser;
+import com.gerasql.parser.app.Explain;
+import com.gerasql.parser.app.Export;
+import com.gerasql.parser.app.Grant;
+import com.gerasql.parser.app.GrantCreate;
+import com.gerasql.parser.app.Insert;
+import com.gerasql.parser.app.Parser;
+import com.gerasql.parser.app.Select;
+import com.gerasql.parser.app.SetZona;
+import com.gerasql.parser.app.Statement;
+import com.gerasql.parser.app.Transaction;
+import com.gerasql.parser.app.Update;
+import com.gerasql.parser.dto.SystemPrivilege;
+import com.gerasql.storage.Credencial;
+import com.gerasql.storage.Pager;
+import com.gerasql.storage.StorageEngine;
+import com.gerasql.storage.Tipos;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+// Una base abierta. Como Conexion, es la sesión del administrador que abrió el archivo;
+// el servidor crea además una Sesion para cada cliente
+public class Executor implements Conexion {
+
+    private final Pager pager;
+
+    // Se asignan al iniciar sesión: antes, las páginas no se pueden descifrar
+    private Catalog catalog;
+    private StorageEngine storage;
+    private Rutinas rutinas;
+    private Interprete interprete;
+    private Restricciones restricciones;
+    private Jobs jobs;
+
+    // Con qué ranura y contraseña se descifró el archivo
+    private String ranura;
+    private char[] clave;
+
+    // Para escribir. Leer no lo necesita: cada consulta ve una foto de lo confirmado.
+    // shortcut: solo escribe una sesión a la vez, y una transacción abierta tiene el turno hasta terminar.
+    // Usar bloqueos por fila cuando quienes escriben esperen demasiado
+    private final Semaphore turno = new Semaphore(1, true);
+
+    private static final int ESPERA_TURNO = 10;
+
+    // La que tiene el turno
+    private Sesion sesion;
+
+    // null en el servidor
+    private Sesion local;
+
+    // Contra la que se comprueban los usuarios que no existen, para tardar lo mismo
+    private static final Credencial IMPOSIBLE = Credencial.imposible();
+
+    // Tiempo máximo de cada instrucción; cero si no hay
+    private Duration limite = Duration.ZERO;
+
+    private Path copiaAnterior;
+
+    private boolean cerrado;
+
+    public Executor(Path archivo) {
+        this(archivo, null);
+    }
+
+    // testigo: archivo que delata si se restauró una copia antigua, o null
+    public Executor(Path archivo, Path testigo) {
+        pager = new Pager(archivo, testigo);
+    }
+
+    public final class Sesion implements Conexion {
+
+        private final String usuario;
+        private Credencial credencial;
+        private boolean enTransaccion;
+        private ZoneId zona = ZoneId.systemDefault();
+
+        private Sesion(String usuario, Credencial credencial) {
+            this.usuario = usuario;
+            this.credencial = credencial;
+        }
+
+        @Override
+        public boolean isEnTransaccion() {
+            return enTransaccion;
+        }
+
+        @Override
+        public void execute(String sql, Consumer<String> salida) {
+
+            Statement stmt = new Parser(Lexer.analizar(sql)).parse();
+
+            if (stmt instanceof SetZona cambio) {
+                zona = Tipos.zona(cambio.zona());
+                salida.accept("Zona horaria: " + zona);
+                return;
+            }
+
+            boolean consulta = stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export;
+
+            if (!enTransaccion && consulta) {
+                leer(stmt, salida);
+                return;
+            }
+
+            // Lo que no es una consulta solo se da por hecho cuando está en el disco
+            StringBuilder resultado = new StringBuilder();
+            long commit;
+
+            if (!enTransaccion) {
+                tomarTurno();
+            }
+
+            sesion = this;
+
+            try {
+
+                comprobarVigente(catalog);
+                ejecutarInstruccion(stmt, sql, consulta ? salida : resultado::append);
+
+                // Cambiar la propia contraseña no cierra la sesión
+                if (stmt instanceof AlterUser alter && normalizar(alter.nombre()).equals(usuario)) {
+                    credencial = catalog.buscarUsuario(usuario).getCredencial();
+                }
+
+                commit = pager.ultimoCommit();
+
+            } finally {
+                soltarTurno();
+            }
+
+            if (!enTransaccion) {
+                pager.confirmar(commit);
+            }
+
+            if (!consulta) {
+                salida.accept(resultado.toString());
+            }
+        }
+
+        private void leer(Statement stmt, Consumer<String> salida) {
+            try (Pager.Instantanea foto = pager.instantanea()) {
+
+                Lectura lectura = lectura(foto);
+
+                comprobarVigente(lectura.catalog());
+
+                if (stmt instanceof Export) {
+                    Exportacion.escribir(lectura.catalog(), new StorageEngine(lectura.catalog(), foto), lectura.rutinas(),
+                            lectura.catalog().buscarUsuario(usuario), salida);
+                    return;
+                }
+
+                Interprete lector = new Interprete(
+                        lectura.catalog(), new StorageEngine(lectura.catalog(), foto), lectura.rutinas()
+                );
+
+                lector.setLimite(limite);
+                lector.ejecutar(stmt, lectura.catalog().buscarUsuario(usuario), zona, salida);
+
+            } catch (StackOverflowError e) {
+                pager.vaciarCache();
+                throw new IllegalStateException("La instrucción es demasiado compleja", e);
+            }
+        }
+
+        // Eliminar un usuario o cambiar su contraseña cierra sus otras sesiones
+        private void comprobarVigente(Catalog catalog) {
+            if (!catalog.existeUsuario(usuario) || !Arrays.equals(
+                    catalog.buscarUsuario(usuario).getCredencial().bytes(), credencial.bytes())) {
+                throw new SecurityException("La sesión ya no es válida: vuelve a entrar");
+            }
+        }
+
+        private void soltarTurno() {
+            if (!enTransaccion) {
+                turno.release();
+            }
+        }
+
+        // Una transacción sin confirmar se pierde
+        @Override
+        public void close() {
+
+            if (!enTransaccion) {
+                return;
+            }
+
+            enTransaccion = false;
+
+            try {
+                revertir();
+            } finally {
+                turno.release();
+            }
+        }
+    }
+
+    // Catálogo y rutinas de una versión. Los comparten todas las consultas mientras no cambien
+    private record Lectura(long version, Catalog catalog, Rutinas rutinas) {
+    }
+
+    private volatile Lectura lectura;
+
+    private Lectura lectura(Pager.Instantanea foto) {
+
+        Lectura actual = lectura;
+
+        if (actual == null || actual.version() != foto.versionCatalogo()) {
+            Catalog leido = new Catalog(foto);
+            actual = new Lectura(foto.versionCatalogo(), leido, new Rutinas(leido, new StorageEngine(leido, foto)));
+            lectura = actual;
+        }
+
+        return actual;
+    }
+
+    // Termina la transacción, pero no espera al disco
+    private void escribirTodo() {
+
+        catalog.escribirCambios();
+        pager.commit();
+
+        if (storage != null) {
+            storage.terminada();
+        }
+    }
+
+    private void confirmarTodo() {
+        escribirTodo();
+        pager.confirmar(pager.ultimoCommit());
+    }
+
+    private void tomarTurno() {
+        try {
+            if (!turno.tryAcquire(ESPERA_TURNO, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("La base está ocupada con la transacción de otro usuario: inténtalo de nuevo");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Operación interrumpida", e);
+        }
+    }
+
+    // true si hay que llamar a crearAdministrador en vez de iniciarSesion
+    public boolean sinUsuarios() {
+        return pager.sinUsuarios();
+    }
+
+    // Devuelve la ruta del respaldo sin cifrar, o null si la base es nueva
+    public Path crearAdministrador(String nombre, char[] password) {
+
+        if (!nombre.matches("[\\p{L}_][\\p{L}\\p{Nd}_]*")) {
+            throw new IllegalArgumentException("El nombre solo puede tener letras, números y '_'");
+        }
+
+        Path respaldo;
+
+        try {
+            respaldo = pager.inicializar(normalizar(nombre), password);
+            catalog = new Catalog(pager);
+            catalog.crearUsuario(normalizar(nombre), true, Credencial.crear(normalizar(nombre), password));
+            confirmarTodo();
+        } catch (RuntimeException e) {
+            pager.rollback();
+            throw e;
+        }
+
+        abrirMotor(normalizar(nombre), password);
+        local = new Sesion(ranura, catalog.buscarUsuario(ranura).getCredencial());
+
+        return respaldo;
+    }
+
+    // Abre el archivo directamente: solo pueden los administradores
+    public boolean iniciarSesion(String nombre, char[] password) {
+
+        if (!pager.desbloquear(normalizar(nombre), password)) {
+            return false;
+        }
+
+        catalog = new Catalog(pager);
+
+        // En los formatos anteriores, cualquier usuario podía descifrar el archivo
+        if (!catalog.existeUsuario(normalizar(nombre)) || !catalog.buscarUsuario(normalizar(nombre)).isAdmin()) {
+            throw new SecurityException("Solo un administrador puede abrir el archivo directamente: usa el servidor");
+        }
+
+        abrirMotor(normalizar(nombre), password);
+        actualizarCatalogo();
+        local = new Sesion(ranura, catalog.buscarUsuario(ranura).getCredencial());
+
+        return true;
+    }
+
+    // Para el servidor: los usuarios entran después con abrirSesion
+    public void abrirConLlave(char[] llave) {
+
+        if (!pager.desbloquear(Pager.SERVIDOR, llave)) {
+            throw new IllegalStateException("La llave no abre esta base de datos: vuelve a ejecutar --preparar");
+        }
+
+        catalog = new Catalog(pager);
+        abrirMotor(Pager.SERVIDOR, llave);
+        actualizarCatalogo();
+    }
+
+    private void actualizarCatalogo() {
+
+        if (!catalog.isVersionAnterior()) {
+            return;
+        }
+
+        copiaAnterior = pager.actualizarFormato();
+        catalog.importarCredenciales(pager::ranura);
+        catalog.getUsuarios().stream().filter(u -> !u.isAdmin()).forEach(u -> pager.quitarRanura(u.getNombre()));
+        restricciones.reconstruirIndices();
+        catalog.guardar();
+        confirmarTodo();
+    }
+
+    // Copia que se hizo al convertir un formato anterior, o null
+    public Path getCopiaAnterior() {
+        return copiaAnterior;
+    }
+
+    private void abrirMotor(String nombre, char[] password) {
+        ranura = nombre;
+        clave = password;
+        storage = new StorageEngine(catalog, pager);
+        rutinas = new Rutinas(catalog, storage);
+        interprete = new Interprete(catalog, storage, rutinas);
+        restricciones = new Restricciones(catalog, storage, rutinas, interprete);
+        jobs = new Jobs(catalog, storage);
+    }
+
+    // Comprueba la contraseña con la base ya abierta. Devuelve null si no es correcta
+    public Sesion abrirSesion(String nombre, char[] password) {
+
+        String usuario = normalizar(nombre);
+
+        Credencial credencial;
+        boolean sinRanura;
+
+        try (Pager.Instantanea foto = pager.instantanea()) {
+            Catalog leido = lectura(foto).catalog();
+            credencial = leido.existeUsuario(usuario) ? leido.buscarUsuario(usuario).getCredencial() : IMPOSIBLE;
+            sinRanura = ranura.equals(Pager.SERVIDOR) && leido.existeUsuario(usuario)
+                    && leido.buscarUsuario(usuario).isAdmin() && pager.ranura(usuario) == null;
+        }
+
+        // Tarda a propósito
+        if (!credencial.acepta(usuario, password)) {
+            return null;
+        }
+
+        Sesion nueva = new Sesion(usuario, credencial);
+
+        if (!sinRanura) {
+            return nueva;
+        }
+
+        // Al cambiar la clave maestra se perdió su ranura, y solo ahora se conoce su contraseña
+        tomarTurno();
+
+        try {
+            nueva.comprobarVigente(catalog);
+            pager.ponerRanura(usuario, password);
+            confirmarTodo();
+        } finally {
+            turno.release();
+        }
+
+        return nueva;
+    }
+
+    // Cambia la clave maestra y guarda en destino una llave con la que el servidor podrá abrir la base
+    public void crearLlaveServidor(Path destino) throws IOException {
+
+        byte[] azar = new byte[32];
+        new SecureRandom().nextBytes(azar);
+        String llave = Base64.getEncoder().encodeToString(azar);
+
+        pager.cambiarLlave(ranura, clave);
+        pager.ponerRanura(Pager.SERVIDOR, llave.toCharArray());
+        Pager.guardarSecreto(destino, llave);
+        confirmarTodo();
+    }
+
+    // password es null si se elimina el administrador
+    private void cambiarRanura(String nombre, char[] password) {
+
+        if (ranura.equals(Pager.SERVIDOR)) {
+
+            // Quien tuviera la clave maestra ya no podrá leer nada nuevo
+            pager.cambiarLlave(ranura, clave);
+
+        } else if (pager.ranura(Pager.SERVIDOR) != null) {
+            throw new IllegalArgumentException("Esta base tiene servidor: cambia sus administradores conectado a él");
+        } else if (password == null) {
+            pager.quitarRanura(nombre);
+        }
+
+        if (password != null) {
+            pager.ponerRanura(nombre, password);
+        }
+
+        if (nombre.equals(ranura)) {
+            clave = password;
+        }
+    }
+
+    public void setLimite(Duration limite) {
+        this.limite = limite;
+        interprete.setLimite(limite);
+    }
+
+    public boolean isFallido() {
+        return pager.isFallido();
+    }
+
+    @Override
+    public boolean isEnTransaccion() {
+        return local != null && local.enTransaccion;
+    }
+
+    @Override
+    public void execute(String sql, Consumer<String> salida) {
+
+        if (local == null) {
+            throw new IllegalStateException("Hay que iniciar sesión");
+        }
+
+        local.execute(sql, salida);
+    }
+
+    private void ejecutarInstruccion(Statement stmt, String sql, Consumer<String> salida) {
+
+        if (stmt instanceof Transaction transaccion) {
+            salida.accept(transaccion(transaccion.tipo()));
+            return;
+        }
+
+        if (sesion.enTransaccion) {
+            pager.marcar();
+        }
+
+        try {
+
+            autorizar(stmt);
+
+            ejecutar(stmt, sql, salida);
+
+            // Deshacer una instrucción posterior vuelve a leer el catálogo de sus páginas
+            catalog.escribirCambios();
+
+            if (!sesion.enTransaccion) {
+                escribirTodo();
+            }
+
+        } catch (IllegalArgumentException | SecurityException e) {
+
+            // Error de la instrucción: se deshace solo ella y la transacción puede continuar
+            if (sesion.enTransaccion) {
+                pager.volverAMarca();
+                recargar();
+            } else {
+                revertir();
+            }
+
+            throw e;
+
+        } catch (RuntimeException | StackOverflowError e) {
+
+            boolean habiaTransaccion = sesion.enTransaccion;
+            sesion.enTransaccion = false;
+
+            if (e instanceof StackOverflowError) {
+                pager.vaciarCache();
+            }
+
+            revertir();
+
+            throw new IllegalStateException(
+                    (e instanceof StackOverflowError ? "La instrucción es demasiado compleja" : e.getMessage())
+                            + (habiaTransaccion ? ". La transacción se revirtió" : ""), e);
+
+        } finally {
+            pager.quitarMarca();
+        }
+    }
+
+    // Ejecuta los jobs que ya tocan, cada uno con los permisos de su dueño y en su propia transacción.
+    // Con una transacción abierta esperan. Devuelve cuántos ejecutó
+    public int ejecutarJobs(Instant ahora) {
+
+        if (jobs == null || !turno.tryAcquire()) {
+            return 0;
+        }
+
+        try {
+            return ejecutarPendientes(ahora);
+        } finally {
+            turno.release();
+        }
+    }
+
+    private int ejecutarPendientes(Instant ahora) {
+
+        List<Jobs.Job> pendientes = jobs.pendientes(ahora);
+
+        for (Jobs.Job job : pendientes) {
+
+            try {
+
+                StringBuilder resultado = new StringBuilder();
+
+                interprete.ejecutar(job.definicion().accion(), catalog.buscarUsuario(job.dueno()),
+                        ZoneId.systemDefault(), resultado::append);
+
+                jobs.registrar(job.definicion(), resultado.toString(), ahora);
+                confirmarTodo();
+
+            } catch (RuntimeException | StackOverflowError e) {
+
+                if (e instanceof StackOverflowError) {
+                    pager.vaciarCache();
+                }
+
+                revertir();
+                jobs.registrar(job.definicion(), "Error: " + e.getMessage(), ahora);
+                confirmarTodo();
+            }
+        }
+
+        return pendientes.size();
+    }
+
+    private String transaccion(Transaction.Tipo tipo) {
+
+        if (sesion.enTransaccion == (tipo == Transaction.Tipo.BEGIN)) {
+            throw new IllegalArgumentException(
+                    sesion.enTransaccion ? "Ya hay una transacción abierta" : "No hay ninguna transacción abierta"
+            );
+        }
+
+        switch (tipo) {
+
+            case BEGIN -> {
+                sesion.enTransaccion = true;
+                return "Transacción iniciada";
+            }
+
+            case COMMIT -> {
+                sesion.enTransaccion = false;
+                escribirTodo();
+                return "Transacción confirmada";
+            }
+
+            default -> {
+                sesion.enTransaccion = false;
+                revertir();
+                return "Transacción revertida";
+            }
+        }
+    }
+
+    private void revertir() {
+
+        pager.rollback();
+
+        if (!pager.isFallido()) {
+            recargar();
+        }
+
+        storage.terminada();
+    }
+
+    // Lo que hay en memoria debe coincidir con las páginas
+    private void recargar() {
+        storage.descartarMemoria();
+        catalog.cargar();
+        rutinas.cargar();
+    }
+
+    private void autorizar(Statement stmt) {
+
+        User actual = catalog.buscarUsuario(sesion.usuario);
+
+        switch (stmt) {
+
+            // Interprete comprueba los permisos de cada tabla
+            case Select select -> {
+            }
+
+            case Explain explain -> {
+            }
+
+            case Export export -> {
+            }
+
+            case Insert insert -> {
+            }
+
+            case Update update -> {
+            }
+
+            case Delete delete -> {
+            }
+
+            case Call call -> {
+            }
+
+            // Cada usuario puede cambiar su propia contraseña
+            case AlterUser alter when normalizar(alter.nombre()).equals(sesion.usuario) -> {
+            }
+
+            case CreateTable create -> exigirCreacion(actual, SystemPrivilege.TABLE);
+
+            case AlterTable alter -> exigirTabla(actual, alter.tableName());
+
+            case CreateJob create -> exigirCreacion(actual, SystemPrivilege.JOB);
+
+            case CreateObject create -> {
+
+                if (create instanceof CreateObject.CreateTrigger trigger) {
+                    exigirCreacion(actual, SystemPrivilege.TRIGGER);
+                    exigirTabla(actual, trigger.tableName());
+                } else {
+                    exigirCreacion(actual, SystemPrivilege.PROCEDURE);
+                }
+
+                if (create.reemplazar() && rutinas.existe(create.nombre())) {
+                    exigirDueno(actual, catalog.duenoDe(create.nombre()), create.nombre());
+                }
+            }
+
+            case DropObject drop -> {
+                switch (drop.tipo()) {
+                    case "TABLE" -> exigirTabla(actual, drop.nombre());
+                    case "INDEX" -> exigirTabla(actual, restricciones.tablaDelIndice(drop.nombre()).getTableName());
+                    case "JOB" -> exigirDueno(actual, jobs.duenoDe(drop.nombre()), drop.nombre());
+                    default -> exigirDueno(actual, catalog.duenoDe(drop.nombre()), drop.nombre());
+                }
+            }
+
+            case Grant grant -> exigirTabla(actual, grant.tableName());
+
+            default -> {
+                if (!actual.isAdmin()) {
+                    throw new SecurityException("Solo un administrador puede hacer esto");
+                }
+            }
+        }
+
+        // Los usuarios viven en parte en el encabezado del archivo: se confirman siempre al momento
+        if (sesion.enTransaccion && (stmt instanceof CreateUser || stmt instanceof AlterUser
+                || stmt instanceof DropUser || stmt instanceof Grant || stmt instanceof GrantCreate)) {
+            throw new IllegalArgumentException("No se pueden administrar usuarios dentro de una transacción");
+        }
+    }
+
+    private static void exigirCreacion(User usuario, SystemPrivilege privilegio) {
+        if (!usuario.puedeCrear(privilegio)) {
+            throw new SecurityException(usuario.getNombre() + " no tiene permiso de CREATE " + privilegio);
+        }
+    }
+
+    private static void exigirDueno(User usuario, String dueno, String objeto) {
+        if (!usuario.esDueno(dueno)) {
+            throw new SecurityException(usuario.getNombre() + " no es dueño de " + objeto);
+        }
+    }
+
+    private void exigirTabla(User usuario, String tableName) {
+
+        // El mismo mensaje si no existe: no se revela a quien no es administrador
+        if (!usuario.isAdmin()) {
+            exigirDueno(usuario, catalog.existeTabla(tableName) ? catalog.buscarTabla(tableName).getDueno() : null, tableName);
+        }
+    }
+
+    private void ejecutar(Statement stmt, String sql, Consumer<String> salida) {
+        if (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Insert || stmt instanceof Update
+                || stmt instanceof Delete || stmt instanceof Call) {
+            interprete.ejecutar(stmt, catalog.buscarUsuario(sesion.usuario), sesion.zona, salida);
+        } else if (stmt instanceof Export) {
+            Exportacion.escribir(catalog, storage, rutinas, catalog.buscarUsuario(sesion.usuario), salida);
+        } else {
+            salida.accept(administrar(stmt, sql));
+        }
+    }
+
+    private String administrar(Statement stmt, String sql) {
+
+        User actual = catalog.buscarUsuario(sesion.usuario);
+        String dueno = actual.isAdmin() ? null : sesion.usuario;
+
+        switch (stmt) {
+
+            case CreateTable create -> {
+                Rutinas.impedirSistema(create.tableName());
+                restricciones.crearTabla(create, actual);
+                return "Tabla creada: " + create.tableName();
+            }
+
+            case AlterTable alter -> {
+                Rutinas.impedirSistema(alter.tableName());
+                restricciones.agregar(catalog.buscarTabla(alter.tableName()), alter.restriccion(), actual);
+                return "Tabla modificada: " + alter.tableName();
+            }
+
+            case CreateJob create -> {
+                jobs.crear(create, sql, sesion.usuario, Instant.now());
+                return "JOB creado: " + create.nombre();
+            }
+
+            case CreateObject create -> {
+                rutinas.crear(create, sql, dueno);
+                return create.tipo() + " creado: " + create.nombre();
+            }
+
+            case DropObject drop -> {
+
+                switch (drop.tipo()) {
+                    case "TABLE" -> {
+                        Rutinas.impedirSistema(drop.nombre());
+                        restricciones.eliminarTabla(catalog.buscarTabla(drop.nombre()));
+                    }
+                    case "INDEX" -> restricciones.eliminarIndice(drop.nombre());
+                    case "JOB" -> jobs.eliminar(drop.nombre());
+                    default -> rutinas.eliminar(drop);
+                }
+
+                return drop.tipo() + " eliminado: " + drop.nombre();
+            }
+
+            case CreateUser create -> {
+                String nombre = normalizar(create.nombre());
+                char[] password = create.password().toCharArray();
+                catalog.crearUsuario(nombre, create.admin(), Credencial.crear(nombre, password));
+
+                if (create.admin()) {
+                    pager.ponerRanura(nombre, password);
+                }
+
+                return "Usuario creado: " + nombre;
+            }
+
+            case AlterUser alter -> {
+                String nombre = normalizar(alter.nombre());
+                char[] password = alter.password().toCharArray();
+                boolean admin = catalog.buscarUsuario(nombre).isAdmin();
+                catalog.cambiarCredencial(nombre, Credencial.crear(nombre, password));
+
+                if (admin) {
+                    cambiarRanura(nombre, password);
+                }
+
+                return "Contraseña cambiada: " + nombre;
+            }
+
+            case DropUser drop -> {
+
+                String nombre = normalizar(drop.nombre());
+
+                // Así siempre queda al menos un administrador
+                if (nombre.equals(sesion.usuario)) {
+                    throw new IllegalArgumentException("No puedes eliminar tu propio usuario");
+                }
+
+                if (jobs.tieneJobs(nombre)) {
+                    throw new IllegalArgumentException("El usuario '" + nombre + "' tiene jobs: elimínalos antes");
+                }
+
+                boolean admin = catalog.buscarUsuario(nombre).isAdmin();
+                catalog.eliminarUsuario(nombre);
+
+                if (admin) {
+                    cambiarRanura(nombre, null);
+                }
+
+                return "Usuario eliminado: " + nombre;
+            }
+
+            case Grant grant -> {
+                String nombre = normalizar(grant.usuario());
+                catalog.buscarTabla(grant.tableName());
+                catalog.cambiarPrivilegios(nombre, grant.conceder(), grant.privilegios(), grant.tableName());
+                return (grant.conceder() ? "Permisos concedidos a: " : "Permisos revocados a: ") + nombre;
+            }
+
+            case GrantCreate grant -> {
+                String nombre = normalizar(grant.usuario());
+                catalog.cambiarCreacion(nombre, grant.conceder(), grant.privilegios());
+                return (grant.conceder() ? "Permisos concedidos a: " : "Permisos revocados a: ") + nombre;
+            }
+
+            default -> throw new IllegalArgumentException("Instrucción no soportada");
+        }
+    }
+
+    private static String normalizar(String nombre) {
+        return nombre.toUpperCase(Locale.ROOT);
+    }
+
+    // Una transacción sin confirmar se pierde
+    @Override
+    public void close() {
+
+        if (cerrado) {
+            return;
+        }
+
+        cerrado = true;
+
+        // Esperar a que termine la instrucción en curso; si tarda demasiado, el WAL evita que se dañe algo
+        if (!isEnTransaccion()) {
+            try {
+                turno.tryAcquire(ESPERA_TURNO, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        local = null;
+        pager.close();
+    }
+}
