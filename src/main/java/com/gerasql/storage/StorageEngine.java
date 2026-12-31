@@ -45,8 +45,11 @@ public class StorageEngine {
     // Páginas que esta transacción añadió: si se deshace, dejan de ser de su tabla
     private final Set<Integer> paginasNuevas = new HashSet<>();
 
-    public StorageEngine(Catalog catalog, Paginas paginas) {
+    private final Registro registro;
+
+    public StorageEngine(Catalog catalog, Paginas paginas, Registro registro) {
         this.catalog = catalog;
+        this.registro = registro;
         this.paginas = paginas;
         arbol = new ArbolB(paginas, catalog::tomarPagina, catalog::liberarPagina);
     }
@@ -79,6 +82,11 @@ public class StorageEngine {
 
     // Filas que tiene la tabla, a partir de sus páginas y de cuántas hay en la primera
     public long estimarFilas(TableSchema schema) {
+
+        if (schema.getTableName().equals(Registro.TABLA)) {
+            return registro.estimarFilas();
+        }
+
         return Math.max(1, (long) schema.getPaginas() * paginas.pagina(schema.getFirstPageId()).getNumSlots());
     }
 
@@ -209,6 +217,12 @@ public class StorageEngine {
 
     // Todas las filas vivas, leyendo una página cada vez
     public Iterable<Ubicacion> filas(TableSchema schema) {
+
+        // Su tabla está vacía: solo sirve para que se pueda consultar
+        if (schema.getTableName().equals(Registro.TABLA)) {
+            return registro.filas();
+        }
+
         return () -> new Iterator<>() {
 
             private int pageId = schema.getFirstPageId();

@@ -221,7 +221,9 @@ flowchart TD
 
 Si cambia cualquier página, cambia el sello. Y al modificar una solo hay que recalcular su camino hacia arriba, no todo el archivo.
 
-**Código:** `storage/Cifrado.java`, `storage/Credencial.java` y `storage/Merkle.java`. La función `ENCRYPT` está en `interprete/CurvaEliptica.java`.
+El registro de consultas va cifrado en archivos aparte, con su propia clave guardada dentro de la base. No usa el WAL: así anotar una lectura no espera al disco.
+
+**Código:** `storage/Registro.java`, `storage/Cifrado.java`, `storage/Credencial.java` y `storage/Merkle.java`. La función `ENCRYPT` está en `interprete/CurvaEliptica.java`.
 
 ## 9. El servidor
 

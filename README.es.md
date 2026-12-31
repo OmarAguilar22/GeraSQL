@@ -30,6 +30,7 @@ git clone https://github.com/OmarAguilar22/GeraSQL.git
 - [Programas](#programas)
 - [Usuarios y permisos](#usuarios-y-permisos)
 - [Cifrado](#cifrado)
+- [Registro de consultas](#registro-de-consultas)
 - [Copias de seguridad](#copias-de-seguridad)
 - [Conectarse desde otro equipo](#conectarse-desde-otro-equipo)
 - [Usarlo desde Java](#usarlo-desde-java)
@@ -353,6 +354,25 @@ SELECT DECRYPT(numero, 'CLAVE_PRIVADA') FROM tarjetas;
 
 La base no guarda la clave privada. Consérvala en otro sitio: sin ella, esos datos no se recuperan. No se puede buscar por el contenido de una columna cifrada.
 
+## Registro de consultas
+
+GeraSQL anota quién ejecutó cada instrucción, cuándo, cuánto tardó y si falló. Se lee como una tabla:
+
+```sql
+SELECT momento, usuario, duracion_ms, consulta FROM SYS_LOG ORDER BY momento DESC LIMIT 20;
+SELECT usuario, COUNT(*) FROM SYS_LOG WHERE error IS NOT NULL GROUP BY usuario;
+SELECT momento, consulta, error FROM SYS_LOG WHERE usuario = 'ANA' AND error IS NOT NULL;
+```
+
+- **Solo lo ven los administradores.** No se puede dar permiso a otros usuarios ni cambiar o borrar anotaciones con SQL.
+- Las columnas son `momento`, `usuario`, `duracion_ms`, `error` y `consulta`. Si terminó bien, `error` es `NULL`.
+- Las contraseñas se sustituyen por `***`, y también los textos de una instrucción que use `ENCRYPT` o `DECRYPT`. **El resto de los valores sí queda anotado**, incluidos los que se insertan.
+- De un programa se anota la llamada, no cada instrucción de dentro. Las tareas aparecen como `JOB nombre`.
+- Está cifrado en dos archivos junto a la base, `gerasql.db-log1` y `gerasql.db-log2`, de 64 MB cada uno como máximo. Al llenarse, se borra lo más antiguo.
+- También se anotan las consultas rechazadas por falta de permisos. Los inicios de sesión no.
+- En una base creada con una versión anterior, se activa solo al abrirla.
+- Añade unos 8 microsegundos a cada consulta. Se nota en lecturas muy cortas dentro del mismo programa: en una prueba bajaron de 155 000 a 67 000 por segundo. Los cambios tardaron lo mismo.
+
 ## Copias de seguridad
 
 Desde la consola, como administrador:
@@ -419,6 +439,7 @@ El resultado es texto y todavía no hay parámetros. **No pegues en el SQL datos
 
 ## Límites
 
+- El registro de consultas está siempre activo: no se puede apagar. Un corte de luz puede perder sus últimas anotaciones, pero no los datos.
 - Escribe una sola transacción a la vez; las demás esperan.
 - Una transacción debe caber en memoria.
 - Al abrir, se lee el archivo entero para comprobarlo.
@@ -447,4 +468,4 @@ En Linux, el separador es `:` en vez de `;`.
 
 El trabajo pasa de `feature/trabajo` a `develop`, luego a `release/qa` para probarlo, y llega a `master` cuando es estable.
 
-No subas al repositorio archivos `.db`, copias `.sql` ni la carpeta de la llave.
+No subas al repositorio archivos `.db` ni `.db-log`, copias `.sql` ni la carpeta de la llave.
