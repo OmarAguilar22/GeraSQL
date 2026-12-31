@@ -9,7 +9,9 @@ import com.gerasql.interprete.Interprete;
 import com.gerasql.interprete.Jobs;
 import com.gerasql.interprete.Restricciones;
 import com.gerasql.interprete.Rutinas;
+import com.gerasql.interprete.Secuencias;
 import com.gerasql.lexer.app.Lexer;
+import com.gerasql.lexer.dto.Token;
 import com.gerasql.parser.app.AlterTable;
 import com.gerasql.parser.app.AlterUser;
 import com.gerasql.parser.app.Bloque;
@@ -28,6 +30,7 @@ import com.gerasql.parser.app.Grant;
 import com.gerasql.parser.app.GrantCreate;
 import com.gerasql.parser.app.Insert;
 import com.gerasql.parser.app.Parser;
+import com.gerasql.parser.app.Secuencia;
 import com.gerasql.parser.app.Select;
 import com.gerasql.parser.app.SetZona;
 import com.gerasql.parser.app.Statement;
@@ -151,7 +154,8 @@ public class Executor implements Conexion {
 
         private void procesar(String sql, Consumer<String> salida) {
 
-            Statement stmt = new Parser(Lexer.analizar(sql)).parse();
+            List<Token> tokens = Lexer.analizar(sql);
+            Statement stmt = new Parser(tokens).parse();
 
             if (stmt instanceof SetZona cambio) {
                 zona = Tipos.zona(cambio.zona());
@@ -159,7 +163,9 @@ public class Executor implements Conexion {
                 return;
             }
 
-            boolean consulta = stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export;
+            // Un SELECT con NEXTVAL también escribe
+            boolean consulta = (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export)
+                    && tokens.stream().noneMatch(t -> t.getValor().equalsIgnoreCase("NEXTVAL"));
 
             if (!enTransaccion && consulta) {
                 leer(stmt, salida);
@@ -746,6 +752,14 @@ public class Executor implements Conexion {
 
             case AlterTable alter -> exigirTabla(actual, alter.tableName());
 
+            case Secuencia secuencia -> {
+                if (secuencia.crear()) {
+                    exigirCreacion(actual, SystemPrivilege.TABLE);
+                } else {
+                    exigirDueno(actual, secuencias().duenoDe(secuencia.nombre()), secuencia.nombre());
+                }
+            }
+
             case CreateJob create -> exigirCreacion(actual, SystemPrivilege.JOB);
 
             case CreateObject create -> {
@@ -767,6 +781,7 @@ public class Executor implements Conexion {
                     case "TABLE" -> exigirTabla(actual, drop.nombre());
                     case "INDEX" -> exigirTabla(actual, restricciones.tablaDelIndice(drop.nombre()).getTableName());
                     case "SCHEMA" -> exigirDueno(actual, null, drop.nombre());
+                    case "SEQUENCE" -> exigirDueno(actual, secuencias().duenoDe(drop.nombre()), drop.nombre());
                     case "JOB" -> exigirDueno(actual, jobs.duenoDe(drop.nombre()), drop.nombre());
                     default -> exigirDueno(actual, catalog.duenoDe(drop.nombre()), drop.nombre());
                 }
@@ -819,6 +834,10 @@ public class Executor implements Conexion {
         }
     }
 
+    private Secuencias secuencias() {
+        return new Secuencias(catalog, storage);
+    }
+
     private Esquemas esquemas() {
         return new Esquemas(catalog, storage);
     }
@@ -850,6 +869,17 @@ public class Executor implements Conexion {
                 return "Esquema creado: " + create.nombre();
             }
 
+            case Secuencia secuencia -> {
+
+                if (secuencia.crear()) {
+                    secuencias().crear(secuencia.nombre(), secuencia.valor(), dueno);
+                } else {
+                    secuencias().reiniciar(secuencia.nombre(), secuencia.valor());
+                }
+
+                return "Secuencia " + (secuencia.crear() ? "creada: " : "modificada: ") + secuencia.nombre();
+            }
+
             case CreateJob create -> {
                 jobs.crear(create, sql, sesion.usuario, Instant.now());
                 return "JOB creado: " + create.nombre();
@@ -869,6 +899,7 @@ public class Executor implements Conexion {
                     }
                     case "SCHEMA" -> esquemas().eliminar(drop.nombre());
                     case "INDEX" -> restricciones.eliminarIndice(drop.nombre());
+                    case "SEQUENCE" -> secuencias().eliminar(drop.nombre());
                     case "JOB" -> jobs.eliminar(drop.nombre());
                     default -> rutinas.eliminar(drop);
                 }

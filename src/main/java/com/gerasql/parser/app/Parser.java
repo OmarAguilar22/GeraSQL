@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 public class Parser {
 
@@ -162,12 +163,20 @@ public class Parser {
     // INSTRUCCIONES
     // =====================================
 
+    // Solo una expresión: la de un DEFAULT
+    public Expression parseDefault() {
+        Expression expresion = parseSuma();
+        expect("EOF");
+        return expresion;
+    }
+
     public Statement parse() {
 
         Statement resultado = switch (palabra(peek())) {
             case "CREATE" -> parseCreate();
             case "DROP" -> parseDrop();
-            case "ALTER" -> palabra(tokens.get(posicion + 1)).equals("TABLE") ? parseAlterTable() : parseAlterUser();
+            case "ALTER" -> palabra(tokens.get(posicion + 1)).equals("TABLE") ? parseAlterTable()
+                    : palabra(tokens.get(posicion + 1)).equals("SEQUENCE") ? parseAlterSequence() : parseAlterUser();
             case "GRANT", "REVOKE" -> parseGrant();
             case "DO" -> {
                 advance();
@@ -239,6 +248,12 @@ public class Parser {
                         advance();
                         yield new CreateSchema(identificador(), avanzarSiPalabra("AUTHORIZATION") ? identificador() : null);
                     }
+                    case "SEQUENCE" -> {
+                        advance();
+                        String nombre = identificador();
+                        boolean inicio = avanzarSiPalabra("START");
+                        yield new Secuencia(true, nombre, inicio ? parseInicio() : 1);
+                    }
                     case "INDEX", "UNIQUE" -> parseCreateIndex();
                     case "JOB" -> parseCreateJob();
                     default -> parseCreateTable();
@@ -256,7 +271,7 @@ public class Parser {
 
         return switch (tipo) {
             case "USER" -> new DropUser(identificador());
-            case "TABLE" -> new DropObject(tipo, nombreTabla());
+            case "TABLE", "SEQUENCE" -> new DropObject(tipo, nombreTabla());
             case "SCHEMA", "INDEX", "JOB", "FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER" ->
                     new DropObject(tipo, identificador());
             default -> throw error("No se puede eliminar: " + tipo);
@@ -362,10 +377,21 @@ public class Parser {
                 continue;
             }
 
-            Column columna = parseColumna();
+            String nombre = identificador();
+            boolean serial = avanzarSiPalabra("SERIAL");
+            String tipo = serial ? null : parseTipo();
+            String defecto = parseOpciones(nombre, noNulas, restricciones);
 
-            columnas.add(columna);
-            parseOpciones(columna.getNombre(), noNulas, restricciones);
+            if (serial) {
+
+                if (defecto != null) {
+                    throw error("Una columna SERIAL no admite DEFAULT");
+                }
+
+                noNulas.add(nombre);
+            }
+
+            columnas.add(serial ? Column.serial(tableName, nombre) : new Column(nombre, tipo, defecto));
 
         } while (avanzarSi("COMMA"));
 
@@ -379,12 +405,16 @@ public class Parser {
     }
 
 
-    // Lo que puede seguir al tipo de una columna, en cualquier orden
-    private void parseOpciones(String columna, List<String> noNulas, List<Constraint> restricciones) {
+    // Lo que puede seguir al tipo de una columna, en cualquier orden. Devuelve su DEFAULT
+    private String parseOpciones(String columna, List<String> noNulas, List<Constraint> restricciones) {
+
+        String defecto = null;
 
         while (true) {
 
-            if (avanzarSi("NOT")) {
+            if (avanzarSiPalabra("DEFAULT")) {
+                defecto = parseDefecto();
+            } else if (avanzarSi("NOT")) {
                 expect("NULL");
                 noNulas.add(columna);
             } else if (avanzarSiPalabra("PRIMARY")) {
@@ -395,7 +425,7 @@ public class Parser {
             } else if (esPalabra("REFERENCES")) {
                 restricciones.add(parseReferencia(List.of(columna)));
             } else {
-                return;
+                return defecto;
             }
         }
     }
@@ -456,6 +486,23 @@ public class Parser {
 
         String tableName = nombreTabla();
 
+        if (avanzarSiPalabra("ALTER")) {
+
+            avanzarSiPalabra("COLUMN");
+
+            String columna = identificador();
+            boolean activar = avanzarSiPalabra("SET");
+
+            if (!activar) {
+                expectPalabra("DROP");
+            }
+
+            expect("NOT");
+            expect("NULL");
+
+            return new AlterTable(tableName, new Constraint.NoNula(columna, activar));
+        }
+
         expectPalabra("ADD");
 
         Constraint restriccion = parseRestriccion();
@@ -465,6 +512,45 @@ public class Parser {
         }
 
         return new AlterTable(tableName, restriccion);
+    }
+
+
+    private Secuencia parseAlterSequence() {
+
+        expectPalabra("ALTER");
+        expectPalabra("SEQUENCE");
+
+        String nombre = nombreTabla();
+
+        expectPalabra("RESTART");
+
+        return new Secuencia(false, nombre, parseInicio());
+    }
+
+
+    // [WITH] número
+    private int parseInicio() {
+
+        avanzarSiPalabra("WITH");
+
+        if (!(numero(expect("NUMBER").getValor()) instanceof Integer inicio)) {
+            throw error("El inicio de una secuencia debe ser un INT");
+        }
+
+        return inicio;
+    }
+
+
+    // Se guarda como texto. Sin comparaciones: el NOT que sigue es de NOT NULL
+    private String parseDefecto() {
+
+        int desde = posicion;
+
+        parseSuma();
+
+        return tokens.subList(desde, posicion).stream()
+                .map(t -> t.getTipo().equals("STRING") ? "'" + t.getValor().replace("'", "''") + "'" : t.getValor())
+                .collect(Collectors.joining(" "));
     }
 
 

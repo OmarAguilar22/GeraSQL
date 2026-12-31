@@ -5,6 +5,7 @@ import com.gerasql.catalog.ForeignKey;
 import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
 import com.gerasql.catalog.User;
+import com.gerasql.lexer.app.Lexer;
 import com.gerasql.parser.app.Bloque;
 import com.gerasql.parser.app.Call;
 import com.gerasql.parser.app.Control;
@@ -12,6 +13,7 @@ import com.gerasql.parser.app.CreateObject;
 import com.gerasql.parser.app.Delete;
 import com.gerasql.parser.app.Explain;
 import com.gerasql.parser.app.Insert;
+import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Select;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Update;
@@ -821,8 +823,47 @@ public class Interprete {
         });
     }
 
-    // Las columnas que no se indican quedan en NULL
-    private static List<Object> repartir(TableSchema schema, List<String> columnas, List<Object> valores) {
+    // Se calcula con los permisos del dueño de la tabla, que es quien lo escribió: quien inserta no necesita
+    // permiso sobre la secuencia, ni presta los suyos
+    private Compilada defecto(TableSchema schema, Column columna) {
+        return compilar(new Parser(Lexer.analizar(columna.getDefecto())).parseDefault(), new Ambito(null),
+                new Contexto(List.of(catalog.usuarioDueno(schema)), false, 0, null, null, null));
+    }
+
+    // Al crear la tabla: así el error no aparece en el primer INSERT
+    void comprobarDefecto(TableSchema schema, Column columna) {
+
+        Expression expresion = new Parser(Lexer.analizar(columna.getDefecto())).parseDefault();
+
+        if (!esConstante(expresion)) {
+            throw new IllegalArgumentException(
+                    "El DEFAULT de " + columna.getNombre() + " solo admite valores y funciones del sistema");
+        }
+
+        Compilada compilada = defecto(schema, columna);
+
+        comprobarTipo(columna, compilada.tipo());
+
+        if (expresion instanceof Expression.Literal) {
+            asignable(columna, compilada.valor().get());
+        }
+    }
+
+    // No depende de tablas ni de programas: se puede crear la tabla antes que ellos al importar
+    private static boolean esConstante(Expression expresion) {
+        return switch (expresion) {
+            case Expression.Literal literal -> true;
+            case Expression.Binaria b -> esConstante(b.izquierda()) && esConstante(b.derecha());
+            case Expression.Negacion negacion -> esConstante(negacion.expresion());
+            case Expression.Conversion conversion -> esConstante(conversion.expresion());
+            case Expression.Llamada llamada -> Funciones.existe(llamada.nombre())
+                    && llamada.argumentos().stream().allMatch(Interprete::esConstante);
+            default -> false;
+        };
+    }
+
+    // Las columnas que no se indican toman su DEFAULT, o NULL si no tienen
+    private List<Object> repartir(TableSchema schema, List<String> columnas, List<Object> valores) {
 
         if (columnas.isEmpty()) {
             return valores;
@@ -846,6 +887,12 @@ public class Interprete {
             }
 
             fila.set(k, valores.get(i));
+        }
+
+        for (int k = 0; k < fila.size(); k++) {
+            if (!usadas.contains(k) && schema.getColumnas().get(k).getDefecto() != null) {
+                fila.set(k, defecto(schema, schema.getColumnas().get(k)).valor().get());
+            }
         }
 
         return fila;
@@ -1666,6 +1713,11 @@ public class Interprete {
             List<String> tipos = new ArrayList<>();
             partes.forEach(p -> tipos.add(p.tipo()));
 
+            if (llamada.nombre().equalsIgnoreCase("NEXTVAL")) {
+                return new Compilada(Funciones.comprobar(llamada.nombre(), tipos),
+                        () -> siguiente((String) valores.get(0).get(), contexto));
+            }
+
             return new Compilada(Funciones.comprobar(llamada.nombre(), tipos),
                     () -> Funciones.llamar(llamada.nombre(), calcular(valores), zona, ahora));
         }
@@ -1683,6 +1735,27 @@ public class Interprete {
         }
 
         return new Compilada(Tipos.base(rutina.tipoRetorno()), () -> invocar(rutina, calcular(argumentos), contexto).valor());
+    }
+
+    private Object siguiente(String secuencia, Contexto contexto) {
+
+        if (secuencia == null) {
+            return null;
+        }
+
+        if (contexto.soloLectura()) {
+            throw new IllegalArgumentException("Una función no puede usar NEXTVAL");
+        }
+
+        Secuencias secuencias = new Secuencias(catalog, storage);
+
+        for (User usuario : contexto.usuarios()) {
+            if (!usuario.esDueno(secuencias.duenoDe(secuencia))) {
+                throw new SecurityException(usuario.getNombre() + " no es dueño de la secuencia " + secuencia);
+            }
+        }
+
+        return secuencias.siguiente(secuencia);
     }
 
     // Un texto escrito en la consulta se convierte al tipo con el que se compara: fecha > '2026-01-31'

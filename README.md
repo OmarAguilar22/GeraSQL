@@ -140,6 +140,7 @@ To write a quote inside a text, double it.
 | `DATE` | | `'2024-05-10'` |
 | `TIMESTAMP` | | Date and time without a zone |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Exact moment, shown in the session's time zone |
+| `SERIAL` | | `INT` that [increases by itself](#automatic-identifiers-and-default-values) |
 | `UUID` | | `GEN_RANDOM_UUID()` creates one |
 | `JSON` | `JSONB` | Validated when stored |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
@@ -159,6 +160,34 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 To add keys to an existing table, use `ALTER TABLE t ADD PRIMARY KEY (column)` and `ALTER TABLE t ADD FOREIGN KEY (column) REFERENCES other (column)`.
+
+### Automatic identifiers and default values
+
+```sql
+CREATE TABLE productos (id SERIAL PRIMARY KEY, nombre TEXT NOT NULL, activo BOOLEAN DEFAULT TRUE);
+INSERT INTO productos (nombre) VALUES ('Lápiz');
+CREATE TABLE sesiones (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), producto INT REFERENCES productos(id), creada TIMESTAMPTZ DEFAULT NOW());
+INSERT INTO sesiones (producto) VALUES (1);
+SELECT * FROM sesiones;
+CREATE SEQUENCE folio START WITH 1000;
+SELECT NEXTVAL('folio');
+ALTER SEQUENCE folio RESTART WITH 5000;
+ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
+```
+
+**Always name the columns when you insert.** The ones you leave out take their default value.
+
+| Option | What it does |
+|---|---|
+| `SERIAL` | Integer that increases by itself: 1, 2, 3... Includes `NOT NULL`, but not `PRIMARY KEY` |
+| `DEFAULT value` | Value used when the column is not named. Accepts values, arithmetic and system functions |
+| `NOT NULL` | Rejects `NULL`. Add or remove it later with `ALTER COLUMN c SET NOT NULL` or `DROP NOT NULL` |
+| `CREATE SEQUENCE` | Independent counter. `NEXTVAL('name')` gives the next number |
+
+- A `SERIAL` column uses the sequence `TABLE_COLUMN_SEQ`, which is dropped with the table. If you insert the numbers yourself, adjust it afterwards with `ALTER SEQUENCE ... RESTART WITH`.
+- To know the number before inserting, ask for it with `SELECT NEXTVAL('productos_id_seq')` and insert it yourself.
+- Only the owner of a sequence or an administrator can use `NEXTVAL`. Inserting into the table does not need that permission.
+- `SERIAL` and `DEFAULT` can only be set when the table is created.
 
 ### Schemas
 
@@ -446,7 +475,7 @@ The result is text, and there are no parameters yet. **Do not paste data typed b
 - A transaction must fit in memory.
 - Opening the database reads the whole file to verify it.
 - `LIKE` scans the whole table. JSON columns cannot be indexed.
-- There is no `UNION`, `CASE`, `BETWEEN`, `DISTINCT` or JDBC driver.
+- There is no `INSERT ... RETURNING`, `UNION`, `CASE`, `BETWEEN`, `DISTINCT` or JDBC driver.
 
 ## Development
 

@@ -138,6 +138,7 @@ Una comilla dentro de un texto se escribe doble.
 | `DATE` | | `'2024-05-10'` |
 | `TIMESTAMP` | | Fecha y hora sin zona |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Momento exacto, se muestra en la zona de la sesión |
+| `SERIAL` | | `INT` que [aumenta solo](#identificadores-automáticos-y-valores-por-defecto) |
 | `UUID` | | `GEN_RANDOM_UUID()` crea uno |
 | `JSON` | `JSONB` | Se comprueba al guardarlo |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
@@ -157,6 +158,34 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 A una tabla que ya existe se le añaden claves con `ALTER TABLE t ADD PRIMARY KEY (columna)` y `ALTER TABLE t ADD FOREIGN KEY (columna) REFERENCES otra (columna)`.
+
+### Identificadores automáticos y valores por defecto
+
+```sql
+CREATE TABLE productos (id SERIAL PRIMARY KEY, nombre TEXT NOT NULL, activo BOOLEAN DEFAULT TRUE);
+INSERT INTO productos (nombre) VALUES ('Lápiz');
+CREATE TABLE sesiones (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), producto INT REFERENCES productos(id), creada TIMESTAMPTZ DEFAULT NOW());
+INSERT INTO sesiones (producto) VALUES (1);
+SELECT * FROM sesiones;
+CREATE SEQUENCE folio START WITH 1000;
+SELECT NEXTVAL('folio');
+ALTER SEQUENCE folio RESTART WITH 5000;
+ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
+```
+
+**Indica siempre las columnas al insertar.** Las que no nombres toman su valor por defecto.
+
+| Opción | Qué hace |
+|---|---|
+| `SERIAL` | Entero que aumenta solo: 1, 2, 3... Incluye `NOT NULL`, pero no `PRIMARY KEY` |
+| `DEFAULT valor` | Valor si no se indica la columna. Admite valores, cuentas y funciones del sistema |
+| `NOT NULL` | No admite `NULL`. Se pone o quita después con `ALTER COLUMN c SET NOT NULL` o `DROP NOT NULL` |
+| `CREATE SEQUENCE` | Contador independiente. `NEXTVAL('nombre')` da el siguiente número |
+
+- Una columna `SERIAL` usa la secuencia `TABLA_COLUMNA_SEQ`, que se borra con la tabla. Si insertas tú los números, ajústala después con `ALTER SEQUENCE ... RESTART WITH`.
+- Para conocer el número antes de insertar, pídelo con `SELECT NEXTVAL('productos_id_seq')` e insértalo tú.
+- Solo el dueño de una secuencia o un administrador puede usar `NEXTVAL`. Para insertar en la tabla no hace falta ese permiso.
+- `SERIAL` y `DEFAULT` solo se pueden poner al crear la tabla.
 
 ### Esquemas
 
@@ -444,7 +473,7 @@ El resultado es texto y todavía no hay parámetros. **No pegues en el SQL datos
 - Una transacción debe caber en memoria.
 - Al abrir, se lee el archivo entero para comprobarlo.
 - `LIKE` recorre toda la tabla. Las columnas JSON no admiten índice.
-- No hay `UNION`, `CASE`, `BETWEEN`, `DISTINCT` ni controlador JDBC.
+- No hay `INSERT ... RETURNING`, `UNION`, `CASE`, `BETWEEN`, `DISTINCT` ni controlador JDBC.
 
 ## Desarrollo
 

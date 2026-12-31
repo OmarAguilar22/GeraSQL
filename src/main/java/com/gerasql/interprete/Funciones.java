@@ -24,6 +24,9 @@ public final class Funciones {
             Map.entry("CURRENT_TIMESTAMP", List.of("TIMESTAMPTZ")),
             Map.entry("CURRENT_DATE", List.of("DATE")),
             Map.entry("GEN_RANDOM_UUID", List.of("UUID")),
+            // La calcula Interprete
+            Map.entry("NEXTVAL", List.of("TEXT", "INT")),
+
             // ENCRYPT necesita la clave pública y DECRYPT la privada
             Map.entry("GEN_KEY_PAIR", List.of("JSON")),
             Map.entry("ENCRYPT", List.of("TEXT", "TEXT", "BLOB")),

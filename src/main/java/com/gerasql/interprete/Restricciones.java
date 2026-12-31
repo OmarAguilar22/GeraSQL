@@ -6,6 +6,7 @@ import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
 import com.gerasql.catalog.User;
 import com.gerasql.parser.app.CreateTable;
+import com.gerasql.parser.dto.Column;
 import com.gerasql.parser.dto.Constraint;
 import com.gerasql.parser.dto.Privilege;
 import com.gerasql.storage.StorageEngine;
@@ -46,6 +47,18 @@ public class Restricciones {
         create.noNulas().forEach(columna -> schema.getNoNulas().add(schema.indiceColumna(columna)));
         catalog.crearTabla(schema);
 
+        for (Column columna : schema.getColumnas()) {
+
+            if (columna.esSerial(schema.getTableName())) {
+                new Secuencias(catalog, storage).crear(
+                        Column.secuencia(schema.getTableName(), columna.getNombre()), 1, schema.getDueno());
+            }
+
+            if (columna.getDefecto() != null) {
+                interprete.comprobarDefecto(schema, columna);
+            }
+        }
+
         // Las claves foráneas al final: pueden apuntar a la PRIMARY KEY de la misma tabla
         create.restricciones().stream().filter(Constraint.Index.class::isInstance)
                 .forEach(r -> agregar(schema, r, usuario));
@@ -65,6 +78,12 @@ public class Restricciones {
 
         rutinas.eliminarTriggers(schema.getTableName());
         storage.eliminarTabla(schema);
+
+        for (Column columna : schema.getColumnas()) {
+            if (columna.esSerial(schema.getTableName())) {
+                new Secuencias(catalog, storage).eliminar(Column.secuencia(schema.getTableName(), columna.getNombre()));
+            }
+        }
     }
 
     public void agregar(TableSchema schema, Constraint restriccion, User usuario) {
@@ -72,9 +91,28 @@ public class Restricciones {
         switch (restriccion) {
             case Constraint.Index indice -> agregarIndice(schema, indice);
             case Constraint.ForeignKey foranea -> agregarForanea(schema, foranea, usuario);
+            case Constraint.NoNula noNula -> cambiarNoNula(schema, noNula);
         }
 
         catalog.guardar();
+    }
+
+    private void cambiarNoNula(TableSchema schema, Constraint.NoNula cambio) {
+
+        int k = schema.indiceColumna(cambio.columna());
+
+        if (cambio.activar()) {
+            schema.getNoNulas().add(k);
+            storage.recorrer(schema).forEach(u -> StorageEngine.validarNulos(schema, u.fila().getValores()));
+            return;
+        }
+
+        if (schema.getColumnas().get(k).esSerial(schema.getTableName())
+                || schema.getIndices().stream().anyMatch(i -> i.primario() && i.columnas().contains(k))) {
+            throw new IllegalArgumentException("Una PRIMARY KEY o SERIAL no puede ser NULL");
+        }
+
+        schema.getNoNulas().remove(k);
     }
 
     private void agregarIndice(TableSchema schema, Constraint.Index definicion) {
