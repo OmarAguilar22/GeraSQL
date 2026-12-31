@@ -167,6 +167,7 @@ To add keys to an existing table, use `ALTER TABLE t ADD PRIMARY KEY (column)` a
 ```sql
 CREATE TABLE productos (id SERIAL PRIMARY KEY, nombre TEXT NOT NULL, activo BOOLEAN DEFAULT TRUE);
 INSERT INTO productos (nombre) VALUES ('Lápiz');
+INSERT INTO productos (nombre) VALUES ('Goma'), ('Regla');
 CREATE TABLE sesiones (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), producto INT REFERENCES productos(id), creada TIMESTAMPTZ DEFAULT NOW());
 INSERT INTO sesiones (producto) VALUES (1);
 SELECT * FROM sesiones;
@@ -176,7 +177,7 @@ ALTER SEQUENCE folio RESTART WITH 5000;
 ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 ```
 
-**Always name the columns when you insert.** The ones you leave out take their default value.
+**Always name the columns when you insert.** The ones you leave out take their default value. With several rows in one `VALUES`, all of them are saved, or none.
 
 | Option | What it does |
 |---|---|
