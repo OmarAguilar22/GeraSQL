@@ -32,6 +32,9 @@ public class Catalog {
     private static final int FIRMA_V4 = 0x47435434; // "GCT4": los índices no estaban en disco
     private static final int FIRMA_V3 = 0x47435433; // "GCT3": sin credenciales
 
+    // Va tras el tipo de la columna, que nunca lo contiene: así vale el mismo formato
+    private static final String DEFECTO = " DEFAULT ";
+
     private static final int LONGITUD = 12;
     private static final int DATOS_PRIMERA = 16;
     private static final int DATOS = 12;
@@ -253,7 +256,14 @@ public class Catalog {
     }
 
     public User usuarioDueno(String objeto) {
-        String dueno = duenos.get(objeto);
+        return usuario(duenos.get(objeto));
+    }
+
+    public User usuarioDueno(TableSchema schema) {
+        return usuario(schema.getDueno());
+    }
+
+    private User usuario(String dueno) {
         return dueno == null ? User.SISTEMA : buscarUsuario(dueno);
     }
 
@@ -411,7 +421,8 @@ public class Catalog {
 
             for (Column columna : schema.getColumnas()) {
                 salida.writeUTF(columna.getNombre());
-                salida.writeUTF(columna.getDeclaracion());
+                salida.writeUTF(columna.getDeclaracion()
+                        + (columna.getDefecto() == null ? "" : DEFECTO + columna.getDefecto()));
             }
 
             escribirEnteros(salida, List.copyOf(schema.getNoNulas()));
@@ -473,7 +484,9 @@ public class Catalog {
             List<Column> columnas = new ArrayList<>();
 
             for (int c = entrada.readInt(); c > 0; c--) {
-                columnas.add(new Column(entrada.readUTF(), entrada.readUTF()));
+                String columna = entrada.readUTF();
+                String[] tipo = entrada.readUTF().split(DEFECTO, 2);
+                columnas.add(new Column(columna, tipo[0], tipo.length == 1 ? null : tipo[1]));
             }
 
             TableSchema schema = new TableSchema(nombre, columnas, dueno.isEmpty() ? null : dueno);

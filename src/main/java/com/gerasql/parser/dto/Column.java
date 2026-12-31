@@ -2,14 +2,41 @@ package com.gerasql.parser.dto;
 
 import com.gerasql.storage.Tipos;
 
+import java.util.Locale;
+
 public class Column {
 
     private final String nombre;
     private final String tipo;
 
+    // Expresión SQL que se calcula al insertar sin indicar la columna; null si no tiene
+    private final String defecto;
+
     public Column(String nombre, String tipo) {
+        this(nombre, tipo, null);
+    }
+
+    public Column(String nombre, String tipo, String defecto) {
         this.nombre = nombre;
         this.tipo = tipo;
+        this.defecto = defecto;
+    }
+
+    // Un entero que toma su valor de una secuencia propia
+    public static Column serial(String tableName, String nombre) {
+        return new Column(nombre, "INT", "NEXTVAL('" + secuencia(tableName, nombre) + "')");
+    }
+
+    public static String secuencia(String tableName, String columna) {
+        return (tableName + "_" + columna + "_SEQ").toUpperCase(Locale.ROOT);
+    }
+
+    public boolean esSerial(String tableName) {
+        return serial(tableName, nombre).defecto.equals(defecto);
+    }
+
+    public String getDefecto() {
+        return defecto;
     }
 
     public String getNombre() {
