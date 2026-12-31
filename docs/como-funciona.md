@@ -248,6 +248,20 @@ flowchart LR
 
 **Código:** `Servidor.java`, `Cliente.java`, `Canal.java`, `Tls.java` y `ClaveDeRed.java`.
 
+### El protocolo
+
+Lo que necesita un conector. Los enteros son de 4 bytes, *big-endian*, y un **mensaje** es su longitud en bytes más el texto en UTF-8.
+
+1. **TLS 1.3.** La huella es el SHA-256 del certificado, en hexadecimal. Se comprueba antes de enviar nada.
+2. **Clave de red.** Cada lado envía 32 bytes al azar. La llave de cada sentido es `HMAC-SHA256(clave, sentido + azar del cliente + azar del servidor)`, donde `sentido` es `cliente` (lo que envía el cliente) o `servidor`. Desde ahí todo va en trozos de hasta 16384 bytes: longitud del trozo cifrado y AES-256-GCM con su etiqueta de 16 bytes al final. El *nonce* son 4 bytes a cero y el número de trozo, en 8 bytes, que empieza en 0 en cada sentido.
+3. **Entrada.** Tres mensajes: `GeraSQL/1 json`, usuario y contraseña. Si la respuesta es un error sin texto, el usuario o la contraseña no son correctos.
+4. **Instrucciones.** Un mensaje con cada una, y se espera su respuesta.
+
+Una **respuesta** son cero o más partes (byte `0` y un mensaje) y un final: byte `1` si fue bien o `2` si falló, un byte que indica si hay una transacción abierta, y un mensaje con el error. Las partes se juntan y se leen por líneas, cada una en JSON:
+
+- Un `SELECT` empieza por las columnas, `[["id","INT"],["nombre","TEXT"]]`, y sigue con una lista por fila, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` y `NULL` llegan como tales. Lo demás es texto, también `DECIMAL`, para no perder dígitos.
+- Lo demás son cadenas con el mensaje del servidor, `"Registros actualizados: 3"`.
+
 ## 10. Programas
 
 Las funciones, los procedimientos, los triggers y los bloques se analizan con el mismo parser. El intérprete recorre sus instrucciones una a una y guarda las variables en un *ámbito*, que es una tabla de nombre y valor.

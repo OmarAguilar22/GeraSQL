@@ -189,6 +189,16 @@ public class ServidorCheck {
 
             falla("clave de red mal copiada", () -> new Cliente(red, huella, clave.substring(1)).close());
 
+            // Un conector de otra versión recibe el motivo, aunque ya haya enviado usuario y contraseña
+            try (Socket otro = Tls.conectar(red, huella)) {
+                Canal canal = ClaveDeRed.canal(otro, otro.getInputStream(), otro.getOutputStream(), clave, false);
+                canal.enviar("GeraSQL/99 json");
+                canal.enviar("admin");
+                canal.enviar(ADMIN);
+                Canal.Respuesta respuesta = canal.recibirRespuesta(parte -> { });
+                comprobar(!respuesta.correcta() && respuesta.texto().contains("GeraSQL/1"), "versión no compatible");
+            }
+
             // Lo que no es TLS no afecta a los demás
             try (Socket basura = new Socket(red.getAddress(), puerto)) {
                 basura.getOutputStream().write("GET / HTTP/1.1\r\n\r\n".getBytes());
@@ -258,6 +268,7 @@ public class ServidorCheck {
 
                 var sordo = Tls.conectar(red, huella);
                 Canal canal = ClaveDeRed.canal(sordo, sordo.getInputStream(), sordo.getOutputStream(), clave, false);
+                canal.enviar(Canal.SALUDO_TEXTO);
                 canal.enviar("admin");
                 canal.enviar(ADMIN);
                 comprobar(canal.recibirRespuesta(parte -> { }).correcta(), "sordo debe entrar");

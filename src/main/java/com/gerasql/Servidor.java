@@ -136,6 +136,19 @@ public class Servidor implements AutoCloseable {
 
     private void atender(Canal canal, String origen) throws IOException {
 
+        String saludo = recibir(canal, true, Canal.MAX_CREDENCIAL);
+
+        if (!saludo.equals(Canal.SALUDO_TEXTO) && !saludo.equals(Canal.SALUDO_JSON)) {
+
+            canal.responder(new Canal.Respuesta(false, false,
+                    "Versión de protocolo no compatible: el servidor usa GeraSQL/1. Actualiza el conector o el servidor"));
+
+            // Usuario y contraseña ya venían detrás: cerrar sin leerlos podría descartar la respuesta
+            recibir(canal, true, Canal.MAX_CREDENCIAL);
+            recibir(canal, true, Canal.MAX_CREDENCIAL);
+            return;
+        }
+
         Executor.Sesion sesion = null;
 
         for (int intento = 0; intento < MAX_INTENTOS && sesion == null; intento++) {
@@ -150,6 +163,8 @@ public class Servidor implements AutoCloseable {
         if (sesion == null) {
             return;
         }
+
+        sesion.setJson(saludo.equals(Canal.SALUDO_JSON));
 
         // Al cerrarse deshace la transacción que quedara abierta
         try (Executor.Sesion abierta = sesion) {
