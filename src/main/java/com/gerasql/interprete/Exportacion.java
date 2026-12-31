@@ -11,6 +11,7 @@ import com.gerasql.storage.Tipos;
 
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -34,7 +35,11 @@ public final class Exportacion {
         StringBuilder trozo = new StringBuilder("-- Copia de GeraSQL. Los datos NO están cifrados\n");
 
         List<TableSchema> tablas = catalog.getSchemas().values().stream()
-                .filter(s -> !Set.of(Rutinas.TABLA, Jobs.TABLA).contains(s.getTableName())).toList();
+                .filter(s -> !Set.of(Rutinas.TABLA, Jobs.TABLA, Esquemas.TABLA).contains(s.getTableName()))
+                .sorted(Comparator.comparing(TableSchema::getTableName)).toList();
+
+        new Esquemas(catalog, storage).nombres()
+                .forEach(esquema -> trozo.append("CREATE SCHEMA ").append(esquema).append(";\n"));
 
         for (TableSchema tabla : tablas) {
 

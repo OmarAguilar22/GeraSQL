@@ -10,7 +10,7 @@ Motor de base de datos SQL escrito en Java 21, sin dependencias. Pensado para pr
 
 - **Cifrado siempre:** cada página del archivo va con AES-256-GCM.
 - **Transacciones:** `BEGIN`, `COMMIT` y `ROLLBACK`, con recuperación tras un corte. Leer no espera a quien escribe.
-- **SQL:** `JOIN`, `LEFT`, `RIGHT` y `FULL JOIN`, subconsultas, índices, claves foráneas, funciones, procedimientos, paquetes, triggers y tareas programadas.
+- **SQL:** `JOIN`, `LEFT`, `RIGHT` y `FULL JOIN`, subconsultas, índices, claves foráneas, funciones, procedimientos, paquetes, bloques anónimos, triggers, tareas programadas y esquemas.
 - **Tipos:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, fechas con zona horaria y texto en cualquier idioma.
 - **Usuarios y permisos** por tabla y por tipo de objeto.
 
@@ -19,6 +19,8 @@ La rama `master` es siempre la versión estable. Para descargarla:
 ```
 git clone https://github.com/OmarAguilar22/GeraSQL.git
 ```
+
+¿Quieres aprender cómo se hace una base de datos? Lee **[Cómo funciona GeraSQL por dentro](docs/como-funciona.md)**.
 
 ## Contenido
 
@@ -109,7 +111,7 @@ La primera vez se crea el administrador. La contraseña debe tener al menos 12 c
 En la consola:
 
 - Cada instrucción va en una línea.
-- Las funciones, procedimientos, paquetes y triggers pueden ocupar varias. Se terminan con `/` en una línea aparte.
+- Las funciones, procedimientos, paquetes, triggers y bloques pueden ocupar varias. Se terminan con `/` en una línea aparte.
 - `.exit` sale.
 
 ```sql
@@ -154,6 +156,19 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 A una tabla que ya existe se le añaden claves con `ALTER TABLE t ADD PRIMARY KEY (columna)` y `ALTER TABLE t ADD FOREIGN KEY (columna) REFERENCES otra (columna)`.
+
+### Esquemas
+
+```sql
+CREATE SCHEMA ventas;
+CREATE TABLE ventas.facturas (id INT PRIMARY KEY, cliente INT REFERENCES clientes(id), total DECIMAL(10,2));
+INSERT INTO ventas.facturas VALUES (1, 1, 250);
+SELECT c.nombre, facturas.total FROM ventas.facturas JOIN clientes c ON c.id = facturas.cliente;
+```
+
+Un esquema agrupa tablas. Dentro de una consulta, `ventas.facturas` también se puede llamar `facturas`. Las tablas sin esquema están en `public`.
+
+`CREATE SCHEMA ventas AUTHORIZATION ana` se lo da a un usuario, que puede crear tablas en él. Solo un administrador crea o borra esquemas, y para borrarlo debe estar vacío. Las funciones y los procedimientos se agrupan en [paquetes](#paquetes).
 
 ### Consultas
 
@@ -214,6 +229,32 @@ ROLLBACK;
 
 ## Programas
 
+### Bloques anónimos y bucles
+
+Un bloque se ejecuta una vez y no se guarda. Puede usar variables, condiciones y bucles, y si falla se deshace todo lo que hizo:
+
+```sql
+DECLARE suma DECIMAL(10,2) = 0;
+BEGIN
+    FOR i IN 2..5 DO
+        INSERT INTO ventas.facturas VALUES (i, 2, i * 10);
+    END FOR;
+    FOR f IN (SELECT total FROM ventas.facturas WHERE cliente = 2) DO
+        SET suma = suma + f.total;
+    END FOR;
+    SELECT suma;
+END;
+/
+```
+
+| Bucle | Qué hace |
+|---|---|
+| `FOR i IN 1..10 DO ... END FOR` | Repite con `i` de 1 a 10, los dos incluidos |
+| `FOR f IN (SELECT ...) DO ... END FOR` | Una vuelta por fila. Sus columnas son `f.columna` |
+| `WHILE condición DO ... END WHILE` | Repite mientras se cumpla |
+
+También funcionan dentro de funciones, procedimientos y triggers. Si no necesitas variables, empieza el bloque con `DO BEGIN`. Dentro de un bloque no se pueden crear tablas, y un `BEGIN` solo abre una transacción.
+
 ### Funciones y procedimientos
 
 Una función devuelve un valor y no puede modificar datos. Un procedimiento sí puede. `RAISE` detiene el programa con un error y deshace sus cambios.
@@ -238,7 +279,7 @@ CALL pedir(12, 2, 100);
 SELECT con_iva(50);
 ```
 
-También hay `DECLARE`, `SET`, `IF ... ELSEIF ... ELSE`, `WHILE ... DO ... END WHILE`, `FOR`, parámetros `OUT` y cursores con `OPEN` y `FETCH`. `CREATE OR REPLACE` sustituye un programa que ya existe.
+También hay `IF ... ELSEIF ... ELSE`, [bucles](#bloques-anónimos-y-bucles), parámetros `OUT` y cursores con `OPEN` y `FETCH`. `CREATE OR REPLACE` sustituye un programa que ya existe.
 
 ### Paquetes
 
@@ -393,6 +434,7 @@ El resultado es texto y todavía no hay parámetros. **No pegues en el SQL datos
 | `catalog` | Tablas, índices, usuarios y permisos |
 | `storage` | Páginas, cifrado, WAL y árbol B+ |
 | `servidor` | Instaladores e iconos |
+| `docs` | [Cómo funciona por dentro](docs/como-funciona.md) |
 
 Las pruebas son programas con `main` en `src/test`. Cada una escribe `OK` si todo va bien:
 

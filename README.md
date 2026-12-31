@@ -10,7 +10,7 @@ A SQL database engine written in Java 21, with no dependencies. It is meant for 
 
 - **Always encrypted:** every page of the file uses AES-256-GCM.
 - **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`, with crash recovery. Reads never wait for writes.
-- **SQL:** inner, left, right and full joins, subqueries, indexes, foreign keys, functions, procedures, packages, triggers and scheduled jobs.
+- **SQL:** inner, left, right and full joins, subqueries, indexes, foreign keys, functions, procedures, packages, anonymous blocks, triggers, scheduled jobs and schemas.
 - **Types:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, dates with time zones, and text in any language.
 - **Users and permissions** per table and per kind of object.
 
@@ -21,6 +21,8 @@ The `master` branch is always the stable version. To download it:
 ```
 git clone https://github.com/OmarAguilar22/GeraSQL.git
 ```
+
+Want to learn how a database is built? Read **[How GeraSQL works inside](docs/how-it-works.md)**.
 
 ## Contents
 
@@ -111,7 +113,7 @@ The first time, you create the administrator. The password must have at least 12
 In the console:
 
 - Each statement goes on one line.
-- Functions, procedures, packages and triggers can span several lines. End them with `/` on its own line.
+- Functions, procedures, packages, triggers and blocks can span several lines. End them with `/` on its own line.
 - `.exit` quits.
 
 ```sql
@@ -156,6 +158,19 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 To add keys to an existing table, use `ALTER TABLE t ADD PRIMARY KEY (column)` and `ALTER TABLE t ADD FOREIGN KEY (column) REFERENCES other (column)`.
+
+### Schemas
+
+```sql
+CREATE SCHEMA ventas;
+CREATE TABLE ventas.facturas (id INT PRIMARY KEY, cliente INT REFERENCES clientes(id), total DECIMAL(10,2));
+INSERT INTO ventas.facturas VALUES (1, 1, 250);
+SELECT c.nombre, facturas.total FROM ventas.facturas JOIN clientes c ON c.id = facturas.cliente;
+```
+
+A schema groups tables. Inside a query, `ventas.facturas` can also be called `facturas`. Tables without a schema are in `public`.
+
+`CREATE SCHEMA ventas AUTHORIZATION ana` gives it to a user, who can then create tables in it. Only an administrator can create or drop schemas, and a schema must be empty to be dropped. Functions and procedures are grouped in [packages](#packages).
 
 ### Queries
 
@@ -216,6 +231,32 @@ ROLLBACK;
 
 ## Stored programs
 
+### Anonymous blocks and loops
+
+A block runs once and is not stored. It can use variables, conditions and loops, and if it fails everything it did is undone:
+
+```sql
+DECLARE suma DECIMAL(10,2) = 0;
+BEGIN
+    FOR i IN 2..5 DO
+        INSERT INTO ventas.facturas VALUES (i, 2, i * 10);
+    END FOR;
+    FOR f IN (SELECT total FROM ventas.facturas WHERE cliente = 2) DO
+        SET suma = suma + f.total;
+    END FOR;
+    SELECT suma;
+END;
+/
+```
+
+| Loop | What it does |
+|---|---|
+| `FOR i IN 1..10 DO ... END FOR` | Repeats with `i` from 1 to 10, both included |
+| `FOR f IN (SELECT ...) DO ... END FOR` | One turn per row. Its columns are `f.column` |
+| `WHILE condition DO ... END WHILE` | Repeats while the condition is true |
+
+They also work inside functions, procedures and triggers. If you do not need variables, start the block with `DO BEGIN`. A block cannot create tables, and `BEGIN` on its own opens a transaction.
+
 ### Functions and procedures
 
 A function returns a value and cannot modify data. A procedure can. `RAISE` stops the program with an error and undoes its changes.
@@ -240,7 +281,7 @@ CALL pedir(12, 2, 100);
 SELECT con_iva(50);
 ```
 
-There are also `DECLARE`, `SET`, `IF ... ELSEIF ... ELSE`, `WHILE ... DO ... END WHILE`, `FOR`, `OUT` parameters, and cursors with `OPEN` and `FETCH`. `CREATE OR REPLACE` replaces an existing program.
+There are also `IF ... ELSEIF ... ELSE`, [loops](#anonymous-blocks-and-loops), `OUT` parameters, and cursors with `OPEN` and `FETCH`. `CREATE OR REPLACE` replaces an existing program.
 
 ### Packages
 
@@ -395,6 +436,7 @@ The result is text, and there are no parameters yet. **Do not paste data typed b
 | `catalog` | Tables, indexes, users and permissions |
 | `storage` | Pages, encryption, WAL and B+ tree |
 | `servidor` | Installers and icons |
+| `docs` | [How it works inside](docs/how-it-works.md) |
 
 The tests are programs with a `main` method in `src/test`. Each one prints `OK` if everything is fine:
 

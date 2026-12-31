@@ -17,7 +17,7 @@ class Respaldo {
 
     // Lo que puede llevar ";" dentro
     static final Pattern PROGRAMA = Pattern.compile(
-            "CREATE\\s+(OR\\s+REPLACE\\s+)?(FUNCTION|PROCEDURE|PACKAGE|TRIGGER)\\b", Pattern.CASE_INSENSITIVE
+            "CREATE\\s+(OR\\s+REPLACE\\s+)?(FUNCTION|PROCEDURE|PACKAGE|TRIGGER)\\b|(DO|DECLARE)\\b", Pattern.CASE_INSENSITIVE
     );
 
     private static final Pattern TRANSACCION = Pattern.compile("(BEGIN|COMMIT|ROLLBACK)\\b", Pattern.CASE_INSENSITIVE);
