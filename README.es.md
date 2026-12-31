@@ -480,6 +480,20 @@ try (Cliente cliente = new Cliente(new InetSocketAddress("192.168.0.10", 5454), 
 
 El resultado es texto y todavía no hay parámetros. **No pegues en el SQL datos escritos por un usuario:** permitiría una inyección SQL.
 
+## Usarlo desde otros lenguajes
+
+Cada lenguaje tiene su conector, en un repositorio aparte. Se conectan por red al servidor.
+
+| Lenguaje | Repositorio |
+|---|---|
+| Node.js | `gerasql-node` |
+
+Para escribir otro, el protocolo está en [Cómo funciona por dentro](docs/como-funciona.md#el-protocolo). `ConectorCheck` arranca un servidor y ejecuta contra él las pruebas de un conector:
+
+```
+java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../gerasql-node/prueba.mjs
+```
+
 ## Límites
 
 - El registro de consultas está siempre activo: no se puede apagar. Un corte de luz puede perder sus últimas anotaciones, pero no los datos.

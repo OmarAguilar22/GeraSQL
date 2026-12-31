@@ -14,6 +14,7 @@ public class Cliente implements Conexion {
 
     private final Canal canal;
     private boolean enTransaccion;
+    private boolean saludado;
 
     public Cliente(Path socket) {
         try {
@@ -33,9 +34,24 @@ public class Cliente implements Conexion {
 
     public boolean iniciarSesion(String usuario, String password) {
         try {
+
+            if (!saludado) {
+                canal.enviar(Canal.SALUDO_TEXTO);
+                saludado = true;
+            }
+
             canal.enviar(usuario);
             canal.enviar(password);
-            return canal.recibirRespuesta(parte -> { }).correcta();
+
+            Canal.Respuesta respuesta = canal.recibirRespuesta(parte -> { });
+
+            // Con usuario o contraseña incorrectos no trae texto
+            if (!respuesta.correcta() && !respuesta.texto().isEmpty()) {
+                throw new IllegalStateException(respuesta.texto());
+            }
+
+            return respuesta.correcta();
+
         } catch (IOException e) {
             throw new UncheckedIOException("El servidor cerró la conexión. Si es por red, comprueba la clave de red", e);
         }

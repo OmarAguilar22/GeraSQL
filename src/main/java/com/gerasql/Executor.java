@@ -39,6 +39,7 @@ import com.gerasql.parser.app.Update;
 import com.gerasql.parser.dto.SystemPrivilege;
 import com.gerasql.storage.Blob;
 import com.gerasql.storage.Credencial;
+import com.gerasql.storage.Json;
 import com.gerasql.storage.Pager;
 import com.gerasql.storage.Registro;
 import com.gerasql.storage.StorageEngine;
@@ -124,10 +125,16 @@ public class Executor implements Conexion {
         private Credencial credencial;
         private boolean enTransaccion;
         private ZoneId zona = ZoneId.systemDefault();
+        private boolean json;
 
         private Sesion(String usuario, Credencial credencial) {
             this.usuario = usuario;
             this.credencial = credencial;
+        }
+
+        // Un SELECT entrega QueryResult.encabezadoJson y filaJson; lo demás, líneas con un texto en JSON
+        void setJson(boolean json) {
+            this.json = json;
         }
 
         @Override
@@ -152,10 +159,12 @@ public class Executor implements Conexion {
             }
         }
 
-        private void procesar(String sql, Consumer<String> salida) {
+        private void procesar(String sql, Consumer<String> destino) {
 
             List<Token> tokens = Lexer.analizar(sql);
             Statement stmt = new Parser(tokens).parse();
+            Consumer<String> salida = json && !(stmt instanceof Select)
+                    ? parte -> destino.accept(Json.cadena(parte) + "\n") : destino;
 
             if (stmt instanceof SetZona cambio) {
                 zona = Tipos.zona(cambio.zona());
@@ -225,7 +234,7 @@ public class Executor implements Conexion {
                 );
 
                 lector.setLimite(limite);
-                lector.ejecutar(stmt, lectura.catalog().buscarUsuario(usuario), zona, salida);
+                lector.ejecutar(stmt, lectura.catalog().buscarUsuario(usuario), zona, json, salida);
 
             } catch (StackOverflowError e) {
                 pager.vaciarCache();
@@ -631,7 +640,7 @@ public class Executor implements Conexion {
                 StringBuilder resultado = new StringBuilder();
 
                 interprete.ejecutar(job.definicion().accion(), catalog.buscarUsuario(job.dueno()),
-                        ZoneId.systemDefault(), resultado::append);
+                        ZoneId.systemDefault(), false, resultado::append);
 
                 jobs.registrar(job.definicion(), resultado.toString(), ahora);
                 confirmarTodo();
@@ -826,7 +835,7 @@ public class Executor implements Conexion {
     private void ejecutar(Statement stmt, String sql, Consumer<String> salida) {
         if (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Insert || stmt instanceof Update
                 || stmt instanceof Delete || stmt instanceof Call || stmt instanceof Bloque) {
-            interprete.ejecutar(stmt, catalog.buscarUsuario(sesion.usuario), sesion.zona, salida);
+            interprete.ejecutar(stmt, catalog.buscarUsuario(sesion.usuario), sesion.zona, sesion.json, salida);
         } else if (stmt instanceof Export) {
             Exportacion.escribir(catalog, storage, rutinas, catalog.buscarUsuario(sesion.usuario), salida);
         } else {

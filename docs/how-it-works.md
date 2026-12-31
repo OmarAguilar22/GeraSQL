@@ -248,6 +248,20 @@ flowchart LR
 
 **Code:** `Servidor.java`, `Cliente.java`, `Canal.java`, `Tls.java` and `ClaveDeRed.java`.
 
+### The protocol
+
+What a connector needs. Integers are 4 bytes, big-endian, and a **message** is its length in bytes plus the text in UTF-8.
+
+1. **TLS 1.3.** The fingerprint is the SHA-256 of the certificate, in hexadecimal. It is checked before sending anything.
+2. **Network key.** Each side sends 32 random bytes. The key for each direction is `HMAC-SHA256(key, direction + client random + server random)`, where `direction` is `cliente` (what the client sends) or `servidor`. From then on everything travels in chunks of up to 16384 bytes: length of the encrypted chunk, then AES-256-GCM with its 16-byte tag at the end. The nonce is 4 zero bytes and the chunk number, in 8 bytes, starting at 0 in each direction.
+3. **Login.** Three messages: `GeraSQL/1 json`, user and password. If the response is an error with no text, the user or the password is wrong.
+4. **Statements.** One message for each, then wait for its response.
+
+A **response** is zero or more parts (byte `0` and a message) and an ending: byte `1` if it succeeded or `2` if it failed, one byte telling whether a transaction is open, and a message with the error. The parts are joined and read line by line, each one in JSON:
+
+- A `SELECT` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
+- Everything else is strings with the server's message, `"Registros actualizados: 3"`.
+
 ## 10. Programs
 
 Functions, procedures, triggers and blocks go through the same parser. The interpreter walks their statements one by one and keeps variables in a *scope*, which is a table of names and values.
