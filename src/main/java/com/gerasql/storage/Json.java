@@ -52,6 +52,13 @@ public record Json(String texto) {
         return texto.equals("null") ? null : texto.startsWith("\"") ? new Lector(texto).cadena() : texto;
     }
 
+    // Un texto cualquiera, escrito como cadena JSON
+    public static String cadena(String texto) {
+        StringBuilder salida = new StringBuilder();
+        Lector.escribir(salida, texto);
+        return salida.toString();
+    }
+
     @Override
     public String toString() {
         return texto;
