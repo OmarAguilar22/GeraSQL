@@ -135,7 +135,8 @@ To write a quote inside a text, double it.
 | `INT` | `INTEGER` | 32-bit integer |
 | `DECIMAL(p,s)` | `NUMERIC` | Exact, up to 38 digits. Use it for money |
 | `FLOAT` | `DOUBLE`, `REAL` | Approximate, 64-bit |
-| `TEXT` | | Unicode text |
+| `TEXT` | `VARCHAR` | Unicode text |
+| `VARCHAR(n)` | | Text of up to `n` characters. Anything longer is an error |
 | `BOOLEAN` | `BOOL` | `TRUE` or `FALSE` |
 | `DATE` | | `'2024-05-10'` |
 | `TIMESTAMP` | | Date and time without a zone |
@@ -188,6 +189,18 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 - To know the number before inserting, ask for it with `SELECT NEXTVAL('productos_id_seq')` and insert it yourself.
 - Only the owner of a sequence or an administrator can use `NEXTVAL`. Inserting into the table does not need that permission.
 - `SERIAL` and `DEFAULT` can only be set when the table is created.
+
+### Inserting and updating with a query
+
+```sql
+CREATE TABLE archivo (id INT PRIMARY KEY, nombre VARCHAR(50));
+INSERT INTO archivo (id, nombre) SELECT id, nombre FROM productos WHERE activo = TRUE;
+UPDATE archivo SET nombre = (SELECT UPPER(p.nombre) FROM productos p WHERE p.id = archivo.id) WHERE id IN (SELECT id FROM productos);
+```
+
+- **`INSERT`** adds every row of the `SELECT`, or none.
+- **`UPDATE`** accepts a `SELECT` in parentheses in `SET` and in `WHERE`. In `SET` it must return a single column and at most one row. If it finds none, it stores `NULL`: the `WHERE` in the example prevents that.
+- You need `SELECT` permission on the tables that are read.
 
 ### Schemas
 

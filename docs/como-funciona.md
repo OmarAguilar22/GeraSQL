@@ -113,10 +113,12 @@ A cada fila se la encuentra con dos números: página y posición. Si la fila se
 - **Al borrar** una fila, su hueco se vuelve a usar.
 - **Si un valor no cabe**, se guarda en otras páginas y en la fila queda dónde empieza.
 - **El catálogo**, en la página 0, recuerda qué tablas, columnas, índices y permisos hay.
+- **El `DEFAULT`** de una columna se guarda en el catálogo como texto SQL, y se calcula en cada `INSERT` que no la nombra.
+- **Una secuencia** es una fila de la tabla `SYS_SECUENCIAS` con el próximo número. `SERIAL` es un `INT` cuyo `DEFAULT` pide ese número.
 
 La **caché** conserva en memoria las páginas usadas hace poco. Cuando se llena, descarta la que lleva más tiempo sin usarse.
 
-**Código:** `storage/Page.java`, `storage/RowSerializer.java`, `storage/StorageEngine.java` y `catalog/Catalog.java`.
+**Código:** `interprete/Secuencias.java`, `storage/Page.java`, `storage/RowSerializer.java`, `storage/StorageEngine.java` y `catalog/Catalog.java`.
 
 ## 5. Índices: el árbol B+
 
@@ -173,7 +175,11 @@ Asegurar que algo está de verdad en el disco es lento. Si varios clientes termi
 
 Cuando el WAL pasa de 16 MB, sus páginas se llevan al archivo y vuelve a empezar vacío.
 
-**Código:** `storage/Wal.java` y `storage/Pager.java`.
+### Leer antes de escribir
+
+`INSERT INTO t SELECT * FROM t` lee la misma tabla en la que escribe. Si insertara mientras lee, encontraría sus propias filas nuevas y no acabaría nunca. Por eso `INSERT` y `UPDATE` calculan primero todas las filas y después escriben la primera. Este error es famoso y se llama *problema de Halloween*.
+
+**Código:** `storage/Wal.java`, `storage/Pager.java`, y los métodos `insertar` y `actualizar` de `interprete/Interprete.java`.
 
 ## 7. Leer y escribir a la vez
 
