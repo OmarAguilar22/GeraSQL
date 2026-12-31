@@ -51,17 +51,16 @@ public class Main {
                 // Para los instaladores
                 case "--logo" -> mostrarLogo(consola);
                 case "--jobs" -> abrirArchivo(consola, scanner, true);
-                case "--conectar" -> {
-                    mostrarLogo(consola);
-                    conectar(consola, scanner, texto(args, 1));
-                }
+                case "--conectar" -> conectar(consola, scanner, Destino.leer(args, 1));
+                case "-h", "-p", "-U", "-c" -> conectar(consola, scanner, Destino.leer(args, 0));
                 case "--preparar" -> preparar(consola, scanner, ruta(args, 1), ruta(args, 2));
                 case "--servidor" -> servir(ruta(args, 1), ruta(args, 2), ruta(args, 3), args.length > 4 ? args[4] : null);
                 default -> throw new IllegalArgumentException("Opción no válida: " + args[0]);
             }
 
         } catch (RuntimeException | IOException e) {
-            System.out.println("Error: " + e.getMessage());
+            // Aparte del resultado, que con -c puede ir a un archivo
+            System.err.println("Error: " + e.getMessage());
             System.exit(1);
         }
     }
@@ -93,8 +92,8 @@ public class Main {
 
         if (posicion >= args.length) {
             throw new IllegalArgumentException(
-                    "Uso: [--jobs | --conectar SOCKET o IP:PUERTO | --preparar BASE LLAVE"
-                            + " | --servidor BASE LLAVE SOCKET [IP:PUERTO]]"
+                    "Uso: [--jobs | --conectar [SOCKET o IP:PUERTO] [-h IP] [-p PUERTO] [-U USUARIO] [-c SQL]"
+                            + " | --preparar BASE LLAVE | --servidor BASE LLAVE SOCKET [IP:PUERTO]]"
             );
         }
 
@@ -107,6 +106,51 @@ public class Main {
     private static InetSocketAddress direccion(String texto) {
         Matcher partes = DIRECCION.matcher(texto);
         return partes.matches() ? new InetSocketAddress(partes.group(1), Integer.parseInt(partes.group(2))) : null;
+    }
+
+    // A qué servidor conectarse y con quién. Con sql, ejecuta esa instrucción y termina
+    private record Destino(String servidor, String usuario, String sql) {
+
+        static Destino leer(String[] args, int desde) {
+
+            String servidor = null;
+            String host = null;
+            String puerto = null;
+            String usuario = null;
+            String sql = null;
+
+            for (int i = desde; i < args.length; i++) {
+                switch (args[i]) {
+                    case "-h" -> host = texto(args, ++i);
+                    case "-p" -> puerto = texto(args, ++i);
+                    case "-U" -> usuario = texto(args, ++i);
+                    case "-c" -> sql = texto(args, ++i);
+                    default -> {
+                        if (args[i].startsWith("-") || servidor != null) {
+                            throw new IllegalArgumentException("Opción no válida: " + args[i]);
+                        }
+                        servidor = args[i];
+                    }
+                }
+            }
+
+            if (host == null && puerto == null) {
+                return new Destino(servidor == null ? "/run/gerasql/socket" : servidor, usuario, sql);
+            }
+
+            if (servidor != null) {
+                throw new IllegalArgumentException("Indica el servidor una sola vez: " + servidor + " o -h y -p");
+            }
+
+            servidor = (host == null ? "127.0.0.1" : host) + ":" + (puerto == null ? "5454" : puerto);
+
+            // Si no, se tomaría por la ruta de un socket
+            if (direccion(servidor) == null) {
+                throw new IllegalArgumentException("IP o puerto no válidos: " + servidor);
+            }
+
+            return new Destino(servidor, usuario, sql);
+        }
     }
 
     // soloJobs, para el cron del sistema: ejecuta los jobs pendientes y termina
@@ -130,7 +174,23 @@ public class Main {
         }
     }
 
-    private static void conectar(Console consola, Scanner scanner, String destino) throws IOException {
+    private static void conectar(Console consola, Scanner scanner, Destino opciones) throws IOException {
+
+        String destino = opciones.servidor();
+        String sql = opciones.sql();
+
+        // No es GERASQL_PASSWORD: esa es la del administrador al crear el contenedor, y pudo cambiar
+        String guardada = System.getenv("GERASQL_CLIENTE_PASSWORD");
+
+        // Sin consola, las preguntas se mezclarían con el resultado y la contraseña se vería al escribirla
+        if (sql != null && consola == null && (opciones.usuario() == null || guardada == null)) {
+            throw new IllegalArgumentException(
+                    "Para usar -c en un script o redirigir su salida, indica -U y la variable GERASQL_CLIENTE_PASSWORD");
+        }
+
+        if (sql == null) {
+            mostrarLogo(consola);
+        }
 
         InetSocketAddress direccion = direccion(destino);
         Path archivo = Path.of(System.getProperty("user.home"), ".gerasql-servidores");
@@ -144,14 +204,20 @@ public class Main {
 
         int guardados = conocidos.size();
 
+        if (sql != null && direccion != null && conocidos.getProperty(destino + ".clave") == null) {
+            throw new IllegalStateException("Conéctate primero a " + destino
+                    + " sin -c, para comprobar su huella y guardar la clave de red");
+        }
+
         try (Cliente cliente = direccion == null
                 ? new Cliente(Path.of(destino))
                 : conectarPorRed(consola, scanner, destino, direccion, conocidos)) {
 
             for (int intento = 0; intento < 3; intento++) {
 
-                String usuario = leer(consola, scanner, "Usuario: ", false);
-                String password = leer(consola, scanner, "Contraseña: ", true);
+                String usuario = opciones.usuario() != null
+                        ? opciones.usuario() : leer(consola, scanner, "Usuario: ", false);
+                String password = guardada != null ? guardada : leer(consola, scanner, "Contraseña: ", true);
 
                 if (usuario == null || password == null) {
                     return;
@@ -167,12 +233,22 @@ public class Main {
                     guardados = conocidos.size();
                 }
 
+                if (correcta && sql != null) {
+                    ejecutar(cliente, sql.trim());
+                    return;
+                }
+
                 if (correcta) {
                     repl(scanner, cliente);
                     return;
                 }
 
-                System.out.println("Error: usuario o contraseña incorrectos");
+                // Repetir la misma solo serviría para bloquear al usuario
+                if (guardada != null) {
+                    throw new IllegalStateException("Usuario o contraseña incorrectos");
+                }
+
+                System.err.println("Error: usuario o contraseña incorrectos");
             }
 
             throw new IllegalStateException("No se inició sesión");
@@ -432,6 +508,17 @@ public class Main {
         }
     }
 
+    private static void ejecutar(Conexion conexion, String input) throws IOException {
+
+        if (input.matches("(?i)(EXPORT|IMPORT)\\b.*")) {
+            respaldar(conexion, input);
+            return;
+        }
+
+        conexion.execute(input, System.out::print);
+        System.out.println();
+    }
+
     private static void repl(Scanner scanner, Conexion conexion) {
 
         while (true) {
@@ -464,13 +551,7 @@ public class Main {
 
             try {
 
-                if (input.matches("(?i)(EXPORT|IMPORT)\\b.*")) {
-                    respaldar(conexion, input);
-                    continue;
-                }
-
-                conexion.execute(input, System.out::print);
-                System.out.println();
+                ejecutar(conexion, input);
 
             } catch (UncheckedIOException e) {
 

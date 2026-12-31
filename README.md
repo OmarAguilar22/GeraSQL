@@ -73,7 +73,7 @@ To log in from that computer:
 
 ```
 sudo usermod -aG gerasql YOUR_USER
-gerasql-cliente
+gerasql
 ```
 
 After `usermod` you have to log out and back in.
@@ -99,13 +99,41 @@ The second command shows the fingerprint and the third one, the network key: tha
 To open the console:
 
 ```
-docker compose exec gerasql java -jar /opt/gerasql/gerasql.jar --conectar /run/gerasql/socket
+docker compose exec gerasql gerasql
 ```
 
 - `GERASQL_USUARIO` and `GERASQL_PUERTO`, also in `.env`, change the user and the port. The user and password are only used the first time, when the database is created.
 - `docker compose up -d --build` updates the server after changing the code.
 - `docker compose down` keeps the data. **`docker compose down -v` deletes it**, along with the key.
 - It is meant for development: the data and the key are in the same volume, and the password is in `.env`.
+
+### The console
+
+The `gerasql` command is the client, like `psql` in PostgreSQL. The Linux installer creates it; `gerasql-cliente`, its previous name, still works.
+
+```
+gerasql                                              # the server on this computer
+gerasql -h 192.168.0.10 -p 5454 -U ana               # another server
+gerasql -U ana -c "SELECT * FROM pedidos"            # runs one query and exits
+```
+
+| Option | What it sets | If missing |
+|---|---|---|
+| `-h` | IP or name of the server | `127.0.0.1` if you give `-p`; otherwise, this computer's socket |
+| `-p` | Port | `5454` |
+| `-U` | User | It asks |
+| `-c` | One statement, `EXPORT DATABASE` included | Opens the console |
+
+Without installing, the same options go after `java -jar gerasql-1.0-SNAPSHOT.jar`.
+
+**In a script**, keep the password in the `GERASQL_CLIENTE_PASSWORD` variable and give `-U`. The result goes to standard output and errors to standard error, with exit code 1:
+
+```
+gerasql -U ana -c "SELECT * FROM pedidos" > pedidos.txt
+```
+
+- The password cannot be given as an option: other users of the computer would see it. The same goes for the text of `-c`, so don't put secret data there.
+- The first time you connect to a server over the network, do it without `-c`, to check its fingerprint and save the network key.
 
 ### Where everything is stored
 
@@ -132,7 +160,7 @@ Opens or creates `gerasql.db` in the current folder.
 | Option | What it does |
 |---|---|
 | *(none)* | Opens `gerasql.db` in the current folder |
-| `--conectar SOCKET` or `--conectar IP:PORT` | Connects to a server |
+| `--conectar SOCKET` or `--conectar IP:PORT` | Connects to a server. Accepts the [console options](#the-console) |
 | `--preparar DATABASE KEY` | Prepares a database for the server |
 | `--servidor DATABASE KEY SOCKET [IP:PORT]` | Starts the server |
 | `--jobs` | Runs the pending jobs and exits |
@@ -476,7 +504,7 @@ For an encrypted backup, close the database or stop the service and copy the `.d
 3. On the other computer:
 
    ```
-   java -jar gerasql-1.0-SNAPSHOT.jar --conectar 192.168.0.10:5454
+   java -jar gerasql-1.0-SNAPSHOT.jar -h 192.168.0.10 -p 5454
    ```
 
 The first time, you have to confirm that the fingerprint matches and type the network key. Copy that key over a safe channel, such as SSH or a USB drive. Both are saved in `.gerasql-servidores`, in your home folder.
