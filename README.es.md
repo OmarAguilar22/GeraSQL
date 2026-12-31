@@ -165,6 +165,7 @@ A una tabla que ya existe se le añaden claves con `ALTER TABLE t ADD PRIMARY KE
 ```sql
 CREATE TABLE productos (id SERIAL PRIMARY KEY, nombre TEXT NOT NULL, activo BOOLEAN DEFAULT TRUE);
 INSERT INTO productos (nombre) VALUES ('Lápiz');
+INSERT INTO productos (nombre) VALUES ('Goma'), ('Regla');
 CREATE TABLE sesiones (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), producto INT REFERENCES productos(id), creada TIMESTAMPTZ DEFAULT NOW());
 INSERT INTO sesiones (producto) VALUES (1);
 SELECT * FROM sesiones;
@@ -174,7 +175,7 @@ ALTER SEQUENCE folio RESTART WITH 5000;
 ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 ```
 
-**Indica siempre las columnas al insertar.** Las que no nombres toman su valor por defecto.
+**Indica siempre las columnas al insertar.** Las que no nombres toman su valor por defecto. Con varias filas en un mismo `VALUES`, se guardan todas o ninguna.
 
 | Opción | Qué hace |
 |---|---|

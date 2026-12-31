@@ -11,11 +11,11 @@ public class Insert implements Statement {
     // Vacía si no se indicaron: todas, en el orden de la tabla
     private final List<String> columnas;
 
-    // Uno de los dos es null
-    private final List<Expression> valores;
+    // Uno de los dos es null. Una lista por fila
+    private final List<List<Expression>> valores;
     private final Select select;
 
-    public Insert(String tableName, List<String> columnas, List<Expression> valores, Select select) {
+    public Insert(String tableName, List<String> columnas, List<List<Expression>> valores, Select select) {
         this.tableName = tableName;
         this.columnas = columnas;
         this.valores = valores;
@@ -30,7 +30,7 @@ public class Insert implements Statement {
         return columnas;
     }
 
-    public List<Expression> getValores() {
+    public List<List<Expression>> getValores() {
         return valores;
     }
 

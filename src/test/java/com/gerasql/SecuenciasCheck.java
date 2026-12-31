@@ -23,6 +23,7 @@ public class SecuenciasCheck {
                 noNulas();
                 varchar();
                 insertarSelect();
+                variasFilas();
                 actualizarSelect();
                 permisos(executor);
                 Respaldo.exportar(executor, carpeta.resolve("copia.sql"));
@@ -214,6 +215,30 @@ public class SecuenciasCheck {
         sql("INSERT INTO o SELECT id + 100, NULL, 'z' FROM o");
         filas("SELECT COUNT(*) FROM r WHERE n = 77", "4");
         sql("DROP TRIGGER tr");
+    }
+
+    private static void variasFilas() {
+
+        sql("CREATE TABLE vf (id SERIAL PRIMARY KEY, s VARCHAR(5), padre INT REFERENCES vf(id))");
+        comprobar(sql("INSERT INTO vf (s) VALUES ('a'), ('b'), (UPPER('c'))").equals("Registros insertados: 3"), "mensaje");
+        comprobar(sql("INSERT INTO vf (s) VALUES ('d')").equals("Registro insertado en: vf"), "mensaje de una");
+        filas("SELECT s FROM vf ORDER BY id", "a", "b", "C", "d");
+
+        // La primera fila puede depender de la segunda
+        sql("INSERT INTO vf VALUES (11, 'e', 12), (12, (SELECT MIN(s) FROM vf WHERE id = 1), NULL)");
+        filas("SELECT s FROM vf WHERE id > 10 ORDER BY id", "e", "a");
+
+        // Todo o nada
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x'), (1, 'y')");
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x'), (20, 'y')");
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x'), (21, 'largo!')");
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x'), (21)");
+        falla("INSERT INTO vf VALUES (20, 'x', NULL), (21, 'y')");
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x'), (21, 'y', 1)");
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x'),");
+        falla("INSERT INTO vf (id, s) VALUES (20, 'x') (21, 'y')");
+        filas("SELECT COUNT(*) FROM vf", "6");
+        sql("DROP TABLE vf");
     }
 
     private static void actualizarSelect() {

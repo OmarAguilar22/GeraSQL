@@ -223,7 +223,7 @@ public class Interprete {
 
             case Insert insert -> {
                 int filas = insertar(insert, contexto);
-                yield insert.getSelect() == null ? "Registro insertado en: " + insert.getTableName()
+                yield insert.getSelect() == null && filas == 1 ? "Registro insertado en: " + insert.getTableName()
                         : "Registros insertados: " + filas;
             }
 
@@ -841,7 +841,9 @@ public class Interprete {
 
         Ambito ambito = new Ambito(contexto.ambito());
 
-        return List.of(calcular(insert.getValores().stream().map(v -> compilar(v, ambito, contexto).valor()).toList()));
+        return insert.getValores().stream()
+                .map(fila -> calcular(fila.stream().map(v -> compilar(v, ambito, contexto).valor()).toList()))
+                .toList();
     }
 
     // Se calcula con los permisos del dueño de la tabla, que es quien lo escribió: quien inserta no necesita
