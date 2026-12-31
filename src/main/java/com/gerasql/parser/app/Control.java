@@ -22,6 +22,10 @@ public sealed interface Control extends Statement {
     record For(String fila, Select select, List<Statement> cuerpo) implements Control {
     }
 
+    // FOR i IN 1..10. Los límites se calculan una sola vez, y los dos entran
+    record ForRango(String variable, Expression desde, Expression hasta, List<Statement> cuerpo) implements Control {
+    }
+
     record DeclareCursor(String nombre, Select select) implements Control {
     }
 

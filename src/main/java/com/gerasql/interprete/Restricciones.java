@@ -31,6 +31,12 @@ public class Restricciones {
 
     public void crearTabla(CreateTable create, User usuario) {
 
+        String esquema = Esquemas.de(create.tableName());
+
+        if (esquema != null) {
+            new Esquemas(catalog, storage).exigir(esquema);
+        }
+
         TableSchema schema = new TableSchema(
                 create.tableName().toUpperCase(Locale.ROOT),
                 create.columnas(),
@@ -207,7 +213,7 @@ public class Restricciones {
 
     private static String nombre(String prefijo, TableSchema schema, List<Integer> columnas) {
 
-        StringBuilder nombre = new StringBuilder(prefijo + schema.getTableName());
+        StringBuilder nombre = new StringBuilder(prefijo + schema.getTableName().replace(".", "__"));
 
         columnas.forEach(k -> nombre.append('_').append(schema.getColumnas().get(k).getNombre().toUpperCase(Locale.ROOT)));
 

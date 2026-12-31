@@ -5,6 +5,7 @@ import com.gerasql.catalog.ForeignKey;
 import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
 import com.gerasql.catalog.User;
+import com.gerasql.parser.app.Bloque;
 import com.gerasql.parser.app.Call;
 import com.gerasql.parser.app.Control;
 import com.gerasql.parser.app.CreateObject;
@@ -231,6 +232,14 @@ public class Interprete {
                 List<String> salida = new ArrayList<>();
                 llamar(call, new Contexto(contexto.usuarios(), false, 0, null, null, salida));
                 salida.add("Procedimiento ejecutado: " + call.nombre());
+                yield String.join("\n", salida);
+            }
+
+            case Bloque bloque -> {
+                List<String> salida = new ArrayList<>();
+                ejecutarBloque(bloque.cuerpo(), new Contexto(
+                        contexto.usuarios(), false, 0, null, Ambito.dePrograma(), salida), false);
+                salida.add("Bloque ejecutado");
                 yield String.join("\n", salida);
             }
 
@@ -1195,6 +1204,15 @@ public class Interprete {
         return new Llamado(valor, ambito);
     }
 
+    private int limite(Expression expresion, Contexto contexto) {
+
+        if (evaluar(expresion, contexto) instanceof Integer valor) {
+            return valor;
+        }
+
+        throw new IllegalArgumentException("Los límites de FOR deben ser INT y no NULL");
+    }
+
     // Devuelve null si llega al final sin encontrar un RETURN
     private Retorno ejecutarBloque(List<Statement> cuerpo, Contexto contexto, boolean puedeCambiarNew) {
 
@@ -1247,6 +1265,19 @@ public class Interprete {
                     }
 
                     contexto.ambito().fuentes.remove(fila);
+                }
+
+                case Control.ForRango rango -> {
+
+                    int hasta = limite(rango.hasta(), contexto);
+
+                    // long: hasta puede ser el mayor INT
+                    for (long i = limite(rango.desde(), contexto); i <= hasta && retorno == null; i++) {
+                        comprobarTiempo();
+                        contexto.ambito().declarar(new Column(rango.variable(), "INT"), (int) i);
+                        retorno = ejecutarBloque(rango.cuerpo(), contexto, puedeCambiarNew);
+                        contexto.ambito().quitar(rango.variable());
+                    }
                 }
 
                 case Control.DeclareCursor cursor -> contexto.ambito().declararCursor(cursor.nombre(), cursor.select());

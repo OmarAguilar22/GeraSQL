@@ -217,7 +217,8 @@ public class Rutinas {
 
     // Modificarla a mano dejaría programas que no se pueden cargar
     public static void impedirSistema(String tableName) {
-        if (tableName.equalsIgnoreCase(TABLA) || tableName.equalsIgnoreCase(Jobs.TABLA)) {
+        if (tableName.equalsIgnoreCase(TABLA) || tableName.equalsIgnoreCase(Jobs.TABLA)
+                || tableName.equalsIgnoreCase(Esquemas.TABLA)) {
             throw new IllegalArgumentException(tableName + " es una tabla del sistema");
         }
     }

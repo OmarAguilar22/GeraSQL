@@ -2,6 +2,7 @@ package com.gerasql;
 
 import com.gerasql.catalog.Catalog;
 import com.gerasql.catalog.User;
+import com.gerasql.interprete.Esquemas;
 import com.gerasql.interprete.Exportacion;
 import com.gerasql.interprete.Interprete;
 import com.gerasql.interprete.Jobs;
@@ -10,9 +11,11 @@ import com.gerasql.interprete.Rutinas;
 import com.gerasql.lexer.app.Lexer;
 import com.gerasql.parser.app.AlterTable;
 import com.gerasql.parser.app.AlterUser;
+import com.gerasql.parser.app.Bloque;
 import com.gerasql.parser.app.Call;
 import com.gerasql.parser.app.CreateJob;
 import com.gerasql.parser.app.CreateObject;
+import com.gerasql.parser.app.CreateSchema;
 import com.gerasql.parser.app.CreateTable;
 import com.gerasql.parser.app.CreateUser;
 import com.gerasql.parser.app.Delete;
@@ -642,11 +645,25 @@ public class Executor implements Conexion {
             case Call call -> {
             }
 
+            // Los permisos se comprueban en cada tabla que toca
+            case Bloque bloque -> {
+            }
+
             // Cada usuario puede cambiar su propia contraseña
             case AlterUser alter when normalizar(alter.nombre()).equals(sesion.usuario) -> {
             }
 
-            case CreateTable create -> exigirCreacion(actual, SystemPrivilege.TABLE);
+            case CreateTable create -> {
+
+                String esquema = Esquemas.de(create.tableName());
+
+                // En un esquema solo crea tablas su dueño, que no necesita otro permiso
+                if (esquema == null) {
+                    exigirCreacion(actual, SystemPrivilege.TABLE);
+                } else {
+                    exigirDueno(actual, esquemas().duenoDe(esquema), esquema);
+                }
+            }
 
             case AlterTable alter -> exigirTabla(actual, alter.tableName());
 
@@ -670,6 +687,7 @@ public class Executor implements Conexion {
                 switch (drop.tipo()) {
                     case "TABLE" -> exigirTabla(actual, drop.nombre());
                     case "INDEX" -> exigirTabla(actual, restricciones.tablaDelIndice(drop.nombre()).getTableName());
+                    case "SCHEMA" -> exigirDueno(actual, null, drop.nombre());
                     case "JOB" -> exigirDueno(actual, jobs.duenoDe(drop.nombre()), drop.nombre());
                     default -> exigirDueno(actual, catalog.duenoDe(drop.nombre()), drop.nombre());
                 }
@@ -713,13 +731,17 @@ public class Executor implements Conexion {
 
     private void ejecutar(Statement stmt, String sql, Consumer<String> salida) {
         if (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Insert || stmt instanceof Update
-                || stmt instanceof Delete || stmt instanceof Call) {
+                || stmt instanceof Delete || stmt instanceof Call || stmt instanceof Bloque) {
             interprete.ejecutar(stmt, catalog.buscarUsuario(sesion.usuario), sesion.zona, salida);
         } else if (stmt instanceof Export) {
             Exportacion.escribir(catalog, storage, rutinas, catalog.buscarUsuario(sesion.usuario), salida);
         } else {
             salida.accept(administrar(stmt, sql));
         }
+    }
+
+    private Esquemas esquemas() {
+        return new Esquemas(catalog, storage);
     }
 
     private String administrar(Statement stmt, String sql) {
@@ -741,6 +763,14 @@ public class Executor implements Conexion {
                 return "Tabla modificada: " + alter.tableName();
             }
 
+            case CreateSchema create -> {
+
+                User nuevo = create.dueno() == null ? actual : catalog.buscarUsuario(normalizar(create.dueno()));
+
+                esquemas().crear(create.nombre(), nuevo.isAdmin() ? null : nuevo.getNombre());
+                return "Esquema creado: " + create.nombre();
+            }
+
             case CreateJob create -> {
                 jobs.crear(create, sql, sesion.usuario, Instant.now());
                 return "JOB creado: " + create.nombre();
@@ -758,6 +788,7 @@ public class Executor implements Conexion {
                         Rutinas.impedirSistema(drop.nombre());
                         restricciones.eliminarTabla(catalog.buscarTabla(drop.nombre()));
                     }
+                    case "SCHEMA" -> esquemas().eliminar(drop.nombre());
                     case "INDEX" -> restricciones.eliminarIndice(drop.nombre());
                     case "JOB" -> jobs.eliminar(drop.nombre());
                     default -> rutinas.eliminar(drop);

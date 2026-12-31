@@ -26,6 +26,11 @@ class Ambito {
             this.alias = alias;
             this.columnas = columnas;
         }
+
+        // A VENTAS.CLIENTES también se la puede llamar CLIENTES
+        boolean seLlama(String nombre) {
+            return nombre.equalsIgnoreCase(alias) || nombre.equalsIgnoreCase(alias.substring(alias.indexOf('.') + 1));
+        }
     }
 
     static class Variable {
@@ -183,7 +188,7 @@ class Ambito {
                 break;
             }
 
-            if (nombre.calificador() != null && !nombre.calificador().equalsIgnoreCase(fuente.alias)) {
+            if (nombre.calificador() != null && !fuente.seLlama(nombre.calificador())) {
                 continue;
             }
 
