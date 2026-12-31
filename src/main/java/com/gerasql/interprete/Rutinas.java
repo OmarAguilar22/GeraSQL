@@ -26,7 +26,8 @@ public class Rutinas {
 
     public static final String TABLA = "SYS_OBJETOS";
 
-    static final Set<String> SISTEMA = Set.of(TABLA, Jobs.TABLA, Esquemas.TABLA, Registro.TABLA, Registro.LLAVES);
+    static final Set<String> SISTEMA = Set.of(TABLA, Jobs.TABLA, Esquemas.TABLA, Secuencias.TABLA,
+            Registro.TABLA, Registro.LLAVES);
 
     private static final List<Column> COLUMNAS = List.of(
             new Column("TIPO", "TEXT"),
