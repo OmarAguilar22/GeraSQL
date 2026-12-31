@@ -32,6 +32,7 @@ Want to learn how a database is built? Read **[How GeraSQL works inside](docs/ho
 - [Stored programs](#stored-programs)
 - [Users and permissions](#users-and-permissions)
 - [Encryption](#encryption)
+- [Query log](#query-log)
 - [Backups](#backups)
 - [Connecting from another computer](#connecting-from-another-computer)
 - [Using it from Java](#using-it-from-java)
@@ -355,6 +356,25 @@ SELECT DECRYPT(numero, 'PRIVATE_KEY') FROM tarjetas;
 
 The database does not store the private key. Keep it somewhere else: without it, that data cannot be recovered. You cannot search by the contents of an encrypted column.
 
+## Query log
+
+GeraSQL records who ran each statement, when, how long it took and whether it failed. You read it like a table:
+
+```sql
+SELECT momento, usuario, duracion_ms, consulta FROM SYS_LOG ORDER BY momento DESC LIMIT 20;
+SELECT usuario, COUNT(*) FROM SYS_LOG WHERE error IS NOT NULL GROUP BY usuario;
+SELECT momento, consulta, error FROM SYS_LOG WHERE usuario = 'ANA' AND error IS NOT NULL;
+```
+
+- **Only administrators can see it.** Access cannot be granted to other users, and entries cannot be changed or deleted with SQL.
+- The columns are `momento` (when), `usuario` (user), `duracion_ms` (milliseconds), `error` and `consulta` (statement). If it went well, `error` is `NULL`.
+- Passwords are replaced with `***`, and so are the texts in any statement that uses `ENCRYPT` or `DECRYPT`. **All other values are recorded**, including the ones you insert.
+- For a program, the call is recorded, not each statement inside it. Jobs appear as `JOB name`.
+- It is encrypted in two files next to the database, `gerasql.db-log1` and `gerasql.db-log2`, of up to 64 MB each. When they fill up, the oldest entries are deleted.
+- Statements rejected for lack of permission are recorded too. Logins are not.
+- In a database created with an earlier version, it turns on by itself when you open it.
+- It adds about 8 microseconds to each statement. You notice it in very short reads inside the same program: in one test they went from 155,000 to 67,000 per second. Changes took the same time.
+
 ## Backups
 
 From the console, as an administrator:
@@ -421,6 +441,7 @@ The result is text, and there are no parameters yet. **Do not paste data typed b
 
 ## Limits
 
+- The query log is always on: it cannot be turned off. A power cut can lose its last entries, but not your data.
 - Only one transaction writes at a time; the others wait.
 - A transaction must fit in memory.
 - Opening the database reads the whole file to verify it.
@@ -449,4 +470,4 @@ On Linux, the separator is `:` instead of `;`.
 
 Work goes from `feature/trabajo` to `develop`, then to `release/qa` for testing, and reaches `master` once it is stable.
 
-Do not commit `.db` files, `.sql` backups or the key folder.
+Do not commit `.db` or `.db-log` files, `.sql` backups or the key folder.

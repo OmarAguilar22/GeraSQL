@@ -144,10 +144,10 @@ public class SeguridadCheck {
         comprobar(!plano.contains("RECONOCIBLE"), "los datos deben estar cifrados");
         comprobar(!plano.contains("secreto"), "las contraseñas no se guardan");
 
-        // Alterar un bit de la página 1 (bloque 2) se detecta
+        // Alterar un bit de la página 3, la de t, se detecta: las dos anteriores son del registro
         int bloque = 4096 + 28;
         byte[] alterado = bytes.clone();
-        alterado[2 * bloque + 100] ^= 1;
+        alterado[4 * bloque + 100] ^= 1;
         Files.write(db, alterado);
         executor = SqlCheck.abrir(db);
         falla(IllegalStateException.class, "SELECT * FROM t");

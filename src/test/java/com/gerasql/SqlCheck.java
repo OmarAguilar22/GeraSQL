@@ -31,6 +31,7 @@ public class SqlCheck {
         } finally {
             executor.close();
             Files.delete(archivo);
+            Files.deleteIfExists(Path.of(archivo + "-log1"));
         }
 
         System.out.println("OK");
