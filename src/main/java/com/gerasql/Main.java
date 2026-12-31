@@ -436,7 +436,7 @@ public class Main {
 
         while (true) {
 
-            System.out.print(conexion.isEnTransaccion() ? "mi-db* > " : "mi-db > ");
+            System.out.print(conexion.isEnTransaccion() ? "SQLAZO* > " : "SQLAZO > ");
 
             // Fin de la entrada (Ctrl+Z / Ctrl+D)
             if (!scanner.hasNextLine()) {
