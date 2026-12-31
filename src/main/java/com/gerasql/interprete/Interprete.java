@@ -222,8 +222,9 @@ public class Interprete {
         return switch (stmt) {
 
             case Insert insert -> {
-                insertar(insert, contexto);
-                yield "Registro insertado en: " + insert.getTableName();
+                int filas = insertar(insert, contexto);
+                yield insert.getSelect() == null ? "Registro insertado en: " + insert.getTableName()
+                        : "Registros insertados: " + filas;
             }
 
             case Update update -> "Registros actualizados: " + actualizar(update, contexto);
@@ -797,30 +798,50 @@ public class Interprete {
     // INSERT, UPDATE Y DELETE
     // =====================================
 
-    private void insertar(Insert insert, Contexto contexto) {
+    private int insertar(Insert insert, Contexto contexto) {
 
         TableSchema schema = abrir(insert.getTableName(), Privilege.INSERT, contexto);
-        Ambito ambito = new Ambito(contexto.ambito());
-        List<Supplier<Object>> expresiones = new ArrayList<>();
+        List<List<Object>> nuevas = new ArrayList<>();
 
-        for (Expression valor : insert.getValores()) {
-            expresiones.add(compilar(valor, ambito, contexto).valor());
+        // Todas las filas antes de insertar la primera: pueden salir de la misma tabla
+        for (List<Object> valores : valores(insert, contexto)) {
+
+            comprobarTiempo();
+
+            List<Object> nueva = repartir(schema, insert.getColumnas(), valores);
+
+            for (int k = 0; k < Math.min(nueva.size(), schema.getColumnas().size()); k++) {
+                nueva.set(k, asignable(schema.getColumnas().get(k), nueva.get(k)));
+            }
+
+            StorageEngine.validar(schema, nueva);
+            nuevas.add(nueva);
         }
-
-        List<Object> nueva = repartir(schema, insert.getColumnas(), calcular(expresiones));
-
-        for (int k = 0; k < Math.min(nueva.size(), schema.getColumnas().size()); k++) {
-            nueva.set(k, asignable(schema.getColumnas().get(k), nueva.get(k)));
-        }
-
-        StorageEngine.validar(schema, nueva);
 
         bloquear(schema, () -> {
-            disparar(true, Privilege.INSERT, schema, null, nueva, contexto);
-            storage.insertar(schema, nueva);
-            comprobarForaneas(schema, List.of(nueva));
-            disparar(false, Privilege.INSERT, schema, null, nueva, contexto);
+
+            for (List<Object> nueva : nuevas) {
+                comprobarTiempo();
+                disparar(true, Privilege.INSERT, schema, null, nueva, contexto);
+                storage.insertar(schema, nueva);
+            }
+
+            comprobarForaneas(schema, nuevas);
+            nuevas.forEach(nueva -> disparar(false, Privilege.INSERT, schema, null, nueva, contexto));
         });
+
+        return nuevas.size();
+    }
+
+    private List<List<Object>> valores(Insert insert, Contexto contexto) {
+
+        if (insert.getSelect() != null) {
+            return compilar(insert.getSelect(), contexto.ambito(), contexto).filas().stream().map(Row::getValores).toList();
+        }
+
+        Ambito ambito = new Ambito(contexto.ambito());
+
+        return List.of(calcular(insert.getValores().stream().map(v -> compilar(v, ambito, contexto).valor()).toList()));
     }
 
     // Se calcula con los permisos del dueño de la tabla, que es quien lo escribió: quien inserta no necesita
@@ -866,7 +887,7 @@ public class Interprete {
     private List<Object> repartir(TableSchema schema, List<String> columnas, List<Object> valores) {
 
         if (columnas.isEmpty()) {
-            return valores;
+            return new ArrayList<>(valores);
         }
 
         if (columnas.size() != valores.size()) {

@@ -4,7 +4,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 
-// SERIAL, secuencias, DEFAULT y NOT NULL. Ejecutar main
+// SERIAL, secuencias, DEFAULT, NOT NULL, VARCHAR INSERT ... SELECT y UPDATE con SELECT. Ejecutar main
 public class SecuenciasCheck {
 
     private static Conexion conexion;
@@ -21,6 +21,9 @@ public class SecuenciasCheck {
                 secuencias();
                 defectos();
                 noNulas();
+                varchar();
+                insertarSelect();
+                actualizarSelect();
                 permisos(executor);
                 Respaldo.exportar(executor, carpeta.resolve("copia.sql"));
             }
@@ -151,6 +154,97 @@ public class SecuenciasCheck {
         falla("ALTER TABLE n ALTER COLUMN zz SET NOT NULL");
     }
 
+    private static void varchar() {
+
+        sql("CREATE TABLE c (id SERIAL, s VARCHAR(5) DEFAULT 'abc', libre VARCHAR, PRIMARY KEY (id))");
+        sql("CREATE INDEX c_s ON c (s)");
+        sql("INSERT INTO c (s) VALUES ('ñandú')");
+        sql("INSERT INTO c (s) VALUES ('😀😀😀😀😀')");
+        sql("INSERT INTO c (libre) VALUES ('" + "x".repeat(500) + "')");
+        falla("INSERT INTO c (s) VALUES ('123456')");
+        falla("INSERT INTO c (s) VALUES (5)");
+        falla("UPDATE c SET s = s || '6' WHERE id = 1");
+        falla("SELECT CAST('123456' AS VARCHAR(5))");
+        filas("SELECT UPPER(CAST(12345 AS VARCHAR(5)) || 'a')", "12345A");
+        filas("SELECT id FROM c WHERE s = 'ñandú' OR s = 'abc' ORDER BY id", "1", "3");
+        filas("SELECT COUNT(*) FROM c JOIN d ON c.s = d.t", "0");
+        falla("CREATE TABLE x (s VARCHAR(0))");
+        falla("CREATE TABLE x (s VARCHAR())");
+        falla("CREATE TABLE x (s VARCHAR(2) DEFAULT 'abc')");
+        falla("DECLARE v VARCHAR(2) = 'abc'; BEGIN SELECT v; END");
+        sql("CREATE TRIGGER largo BEFORE INSERT ON c BEGIN SET NEW.s = NEW.s || '-'; END");
+        falla("INSERT INTO c (s) VALUES ('12345')");
+        sql("DROP TRIGGER largo");
+    }
+
+    private static void insertarSelect() {
+
+        sql("CREATE TABLE o (id INT, padre INT, s TEXT)");
+        sql("INSERT INTO o VALUES (2, 1, 'hijo')");
+        sql("INSERT INTO o VALUES (1, NULL, 'padre')");
+
+        // Las claves foráneas se comprueban al final: aquí el hijo va antes
+        sql("CREATE TABLE p (id INT PRIMARY KEY, padre INT REFERENCES p(id), s VARCHAR(5))");
+        comprobar(sql("INSERT INTO p SELECT * FROM o").equals("Registros insertados: 2"), "mensaje");
+        filas("SELECT s FROM p ORDER BY id", "padre", "hijo");
+
+        // Todo o nada
+        falla("INSERT INTO p SELECT id + 2, padre, s || '12' FROM o");
+        falla("INSERT INTO p SELECT id + 1, padre, s FROM o");
+        falla("INSERT INTO p SELECT id + 10, 99, s FROM o");
+        falla("INSERT INTO p SELECT id FROM o");
+        falla("INSERT INTO p (id, s) SELECT id FROM o");
+        filas("SELECT COUNT(*) FROM p", "2");
+
+        // En la misma tabla, con paréntesis, agrupado, sin filas y dentro de un bloque
+        sql("INSERT INTO o (SELECT id + 10, padre, s FROM o)");
+        filas("SELECT COUNT(*) FROM o", "4");
+        sql("CREATE TABLE r (id SERIAL PRIMARY KEY, s TEXT, n INT)");
+        sql("INSERT INTO r (s, n) SELECT s, COUNT(*) FROM o GROUP BY s ORDER BY s");
+        filas("SELECT s FROM r WHERE n = 2 ORDER BY id", "hijo", "padre");
+        sql("INSERT INTO r (SELECT NEXTVAL('r_id_seq'), 'omar', 0)");
+        filas("SELECT id FROM r WHERE s = 'omar'", "3");
+        comprobar(sql("INSERT INTO r (s) (SELECT s FROM o WHERE id = 99)").equals("Registros insertados: 0"), "sin filas");
+        sql("DECLARE v INT = 10; BEGIN INSERT INTO r (s, n) SELECT s, v FROM o WHERE id > v; END");
+        filas("SELECT COUNT(*) FROM r WHERE n = 10", "2");
+        falla("INSERT INTO r (s) (SELECT s FROM o");
+
+        // Cada fila dispara el trigger
+        sql("CREATE TRIGGER tr AFTER INSERT ON o BEGIN INSERT INTO r (s, n) VALUES (NEW.s, 77); END");
+        sql("INSERT INTO o SELECT id + 100, NULL, 'z' FROM o");
+        filas("SELECT COUNT(*) FROM r WHERE n = 77", "4");
+        sql("DROP TRIGGER tr");
+    }
+
+    private static void actualizarSelect() {
+
+        sql("CREATE TABLE cli (id INT PRIMARY KEY, total INT, s VARCHAR(5))");
+        sql("CREATE TABLE ped (id SERIAL PRIMARY KEY, cli INT, n INT, s TEXT)");
+        sql("DO BEGIN FOR i IN 1..3 DO INSERT INTO cli (id) VALUES (i); END FOR; END");
+        sql("INSERT INTO ped (cli, n, s) SELECT 1, id * 10, 'uno' FROM cli");
+        sql("INSERT INTO ped (cli, n, s) VALUES (2, 5, 'demasiado largo')");
+
+        // Un valor para todas, uno distinto para cada fila, y NULL si no hay
+        sql("UPDATE cli SET total = (SELECT MAX(n) FROM ped)");
+        filas("SELECT COUNT(*) FROM cli WHERE total = 30", "3");
+        sql("UPDATE cli SET total = (SELECT SUM(n) FROM ped WHERE ped.cli = cli.id) + 1");
+        filas("SELECT total FROM cli ORDER BY id", "61", "6", "NULL");
+
+        // En el WHERE, y leyendo la misma tabla que cambia
+        sql("UPDATE cli SET total = 0 WHERE id NOT IN (SELECT cli FROM ped)");
+        sql("UPDATE cli SET total = total + (SELECT SUM(total) FROM cli) WHERE EXISTS (SELECT 1 FROM ped p WHERE p.cli = cli.id)");
+        filas("SELECT total FROM cli ORDER BY id", "128", "73", "0");
+
+        // Más de una fila, o un texto que no cabe: no cambia nada
+        falla("UPDATE cli SET total = (SELECT n FROM ped)");
+        falla("UPDATE cli SET total = (SELECT n, id FROM ped WHERE id = 1)");
+        falla("UPDATE cli SET s = (SELECT MAX(s) FROM ped WHERE ped.cli = cli.id), total = 1 WHERE id = 2 OR id = 1 AND 1 = 0");
+        falla("UPDATE cli SET s = (SELECT MIN(s) FROM ped)");
+        filas("SELECT total FROM cli ORDER BY id", "128", "73", "0");
+        sql("UPDATE cli SET s = (SELECT s FROM ped WHERE ped.cli = cli.id LIMIT 1) WHERE id = 1");
+        filas("SELECT s FROM cli WHERE id = 1", "uno");
+    }
+
     private static void permisos(Executor executor) {
 
         sql("CREATE USER ana PASSWORD 'secreto-de-ana'");
@@ -166,6 +260,12 @@ public class SecuenciasCheck {
         prohibido("SELECT NEXTVAL('folio')");
         prohibido("SELECT NEXTVAL('nada')");
         prohibido("ALTER SEQUENCE folio RESTART WITH 1");
+        prohibido("INSERT INTO v.t (s) SELECT s FROM o");
+        prohibido("INSERT INTO v.t (s) SELECT s FROM v.t");
+        prohibido("INSERT INTO o SELECT 1, 1, 'x'");
+        admin.execute("GRANT SELECT, UPDATE ON cli TO ana");
+        prohibido("UPDATE cli SET total = (SELECT MAX(n) FROM ped)");
+        prohibido("UPDATE cli SET total = 1 WHERE id IN (SELECT cli FROM ped)");
         prohibido("DROP SEQUENCE folio");
         prohibido("ALTER TABLE v.t ALTER COLUMN s SET NOT NULL");
 
@@ -201,8 +301,10 @@ public class SecuenciasCheck {
         sql("INSERT INTO d (n) VALUES (4)");
         filas("SELECT COUNT(*) FROM d WHERE n = 4 AND f = 10 AND t = 'it''s' AND id IS NOT NULL AND b = TRUE", "1");
         falla("INSERT INTO d (n, t) VALUES (5, NULL)");
+        falla("INSERT INTO c (s) VALUES ('123456')");
+        filas("SELECT s FROM c WHERE id = 1", "ñandú");
         sql("DROP TABLE v.t");
-        filas("SELECT nombre FROM SYS_SECUENCIAS", "FOLIO");
+        filas("SELECT nombre FROM SYS_SECUENCIAS ORDER BY nombre", "C_ID_SEQ", "FOLIO", "PED_ID_SEQ", "R_ID_SEQ");
     }
 
     private static String sql(String consulta) {
