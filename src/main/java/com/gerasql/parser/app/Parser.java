@@ -125,6 +125,19 @@ public class Parser {
     }
 
 
+    // tabla o esquema.tabla. PUBLIC es el de las tablas sin esquema
+    private String nombreTabla() {
+
+        String nombre = identificador();
+
+        if (!avanzarSi("DOT")) {
+            return nombre;
+        }
+
+        return nombre.equalsIgnoreCase("PUBLIC") ? identificador() : nombre + "." + identificador();
+    }
+
+
     // Uno o más elementos separados por comas
     private <T> List<T> lista(Supplier<T> elemento) {
 
@@ -156,6 +169,11 @@ public class Parser {
             case "DROP" -> parseDrop();
             case "ALTER" -> palabra(tokens.get(posicion + 1)).equals("TABLE") ? parseAlterTable() : parseAlterUser();
             case "GRANT", "REVOKE" -> parseGrant();
+            case "DO" -> {
+                advance();
+                yield new Bloque(parseCuerpo());
+            }
+            case "DECLARE" -> parseBloqueConVariables();
             case "EXPORT" -> {
                 advance();
                 expectPalabra("DATABASE");
@@ -217,6 +235,10 @@ public class Parser {
 
                 yield switch (palabra(peek())) {
                     case "USER" -> parseCreateUser();
+                    case "SCHEMA" -> {
+                        advance();
+                        yield new CreateSchema(identificador(), avanzarSiPalabra("AUTHORIZATION") ? identificador() : null);
+                    }
                     case "INDEX", "UNIQUE" -> parseCreateIndex();
                     case "JOB" -> parseCreateJob();
                     default -> parseCreateTable();
@@ -234,7 +256,8 @@ public class Parser {
 
         return switch (tipo) {
             case "USER" -> new DropUser(identificador());
-            case "TABLE", "INDEX", "JOB", "FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER" ->
+            case "TABLE" -> new DropObject(tipo, nombreTabla());
+            case "SCHEMA", "INDEX", "JOB", "FUNCTION", "PROCEDURE", "PACKAGE", "TRIGGER" ->
                     new DropObject(tipo, identificador());
             default -> throw error("No se puede eliminar: " + tipo);
         };
@@ -287,7 +310,7 @@ public class Parser {
 
         expectPalabra("ON");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
 
         expectPalabra(conceder ? "TO" : "FROM");
 
@@ -323,7 +346,7 @@ public class Parser {
 
         expect("TABLE");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
         List<Column> columnas = new ArrayList<>();
         List<String> noNulas = new ArrayList<>();
         List<Constraint> restricciones = new ArrayList<>();
@@ -403,7 +426,7 @@ public class Parser {
 
         expectPalabra("REFERENCES");
 
-        String tabla = identificador();
+        String tabla = nombreTabla();
         List<String> referencias = parseColumnas();
         boolean cascada = avanzarSiPalabra("ON");
 
@@ -431,7 +454,7 @@ public class Parser {
         expectPalabra("ALTER");
         expect("TABLE");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
 
         expectPalabra("ADD");
 
@@ -455,7 +478,7 @@ public class Parser {
 
         expectPalabra("ON");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
 
         return new AlterTable(tableName, new Constraint.Index(nombre, unico, false, parseColumnas()));
     }
@@ -525,7 +548,7 @@ public class Parser {
         expect("INSERT");
         expect("INTO");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
         List<String> columnas = peek().getTipo().equals("LPAREN") ? parseColumnas() : List.of();
 
         expect("VALUES");
@@ -546,7 +569,7 @@ public class Parser {
 
         if (avanzarSi("FROM")) {
 
-            tablas.add(new Select.Tabla(identificador(), parseAlias(), null, false, false));
+            tablas.add(new Select.Tabla(nombreTabla(), parseAlias(), null, false, false));
 
             while (esPalabra("INNER") || esPalabra("JOIN") || esPalabra("LEFT")
                     || esPalabra("RIGHT") || esPalabra("FULL")) {
@@ -561,7 +584,7 @@ public class Parser {
 
                 expectPalabra("JOIN");
 
-                String tableName = identificador();
+                String tableName = nombreTabla();
                 String alias = parseAlias();
 
                 expectPalabra("ON");
@@ -649,7 +672,7 @@ public class Parser {
 
         expect("UPDATE");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
 
         expect("SET");
 
@@ -676,7 +699,7 @@ public class Parser {
         expect("DELETE");
         expect("FROM");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
 
         return new Delete(tableName, parseWhere());
     }
@@ -817,7 +840,7 @@ public class Parser {
 
         expectPalabra("ON");
 
-        String tableName = identificador();
+        String tableName = nombreTabla();
 
         return new CreateObject.CreateTrigger(reemplazar, nombre, antes, evento, tableName, parseCuerpo());
     }
@@ -830,6 +853,22 @@ public class Parser {
         expectPalabra("END");
 
         return cuerpo;
+    }
+
+
+    // DECLARE x INT = 1; y TEXT; BEGIN ... END. DECLARE se puede repetir en cada variable
+    private Bloque parseBloqueConVariables() {
+
+        List<Statement> instrucciones = new ArrayList<>();
+
+        do {
+            instrucciones.add(anidado(this::parseDeclare));
+            expect("SEMICOLON");
+        } while (!esPalabra("BEGIN"));
+
+        instrucciones.addAll(parseCuerpo());
+
+        return new Bloque(instrucciones);
     }
 
 
@@ -887,7 +926,7 @@ public class Parser {
 
     private Statement parseDeclare() {
 
-        advance();
+        avanzarSiPalabra("DECLARE");
 
         String nombre = identificador();
 
@@ -957,18 +996,33 @@ public class Parser {
 
         advance();
 
-        String fila = identificador();
+        String nombre = identificador();
 
         expectPalabra("IN");
-        expect("LPAREN");
-        Select select = parseSelect();
-        expect("RPAREN");
+
+        Select select = null;
+        Expression desde = null;
+        Expression hasta = null;
+
+        if (peek().getTipo().equals("LPAREN") && tokens.get(posicion + 1).getTipo().equals("SELECT")) {
+            advance();
+            select = parseSelect();
+            expect("RPAREN");
+        } else {
+            desde = parseSuma();
+            expect("DOT");
+            expect("DOT");
+            hasta = parseSuma();
+        }
+
         expectPalabra("DO");
         List<Statement> cuerpo = parseBloque();
         expectPalabra("END");
         expectPalabra("FOR");
 
-        return new Control.For(fila, select, cuerpo);
+        return select != null
+                ? new Control.For(nombre, select, cuerpo)
+                : new Control.ForRango(nombre, desde, hasta, cuerpo);
     }
 
 
@@ -1298,9 +1352,24 @@ public class Parser {
 
 
     private Expression.Nombre parseNombre(String primero) {
-        return avanzarSi("DOT")
-                ? new Expression.Nombre(primero, identificador())
-                : new Expression.Nombre(null, primero);
+
+        // Dos puntos seguidos son los de FOR i IN a..b
+        if (!peek().getTipo().equals("DOT") || tokens.get(posicion + 1).getTipo().equals("DOT")) {
+            return new Expression.Nombre(null, primero);
+        }
+
+        advance();
+
+        String segundo = identificador();
+
+        // esquema.tabla.columna
+        if (peek().getTipo().equals("DOT") && tokens.get(posicion + 1).getTipo().equals("IDENTIFIER")) {
+            advance();
+            String calificador = primero.equalsIgnoreCase("PUBLIC") ? segundo : primero + "." + segundo;
+            return new Expression.Nombre(calificador, identificador());
+        }
+
+        return new Expression.Nombre(primero, segundo);
     }
 
 
