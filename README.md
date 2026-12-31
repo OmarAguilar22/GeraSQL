@@ -78,6 +78,35 @@ gerasql-cliente
 
 After `usermod` you have to log out and back in.
 
+### With Docker, for development
+
+You don't need Java or Maven. Create a `.env` file in the project folder with the administrator's password, at least 12 characters long:
+
+```
+GERASQL_PASSWORD='your password'
+```
+
+And start the server:
+
+```
+docker compose up -d
+docker compose logs gerasql
+docker compose exec gerasql cat /var/lib/gerasql/llave/llave.red
+```
+
+The second command shows the fingerprint and the third one, the network key: that is what the connectors ask for, along with the user `admin` and its password. The server listens on `127.0.0.1:5454`, only for this computer.
+
+To open the console:
+
+```
+docker compose exec gerasql java -jar /opt/gerasql/gerasql.jar --conectar /run/gerasql/socket
+```
+
+- `GERASQL_USUARIO` and `GERASQL_PUERTO`, also in `.env`, change the user and the port. The user and password are only used the first time, when the database is created.
+- `docker compose up -d --build` updates the server after changing the code.
+- `docker compose down` keeps the data. **`docker compose down -v` deletes it**, along with the key.
+- It is meant for development: the data and the key are in the same volume, and the password is in `.env`.
+
 ### Where everything is stored
 
 The paths follow the usual MariaDB and MySQL layout:
