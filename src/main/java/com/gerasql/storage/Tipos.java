@@ -57,7 +57,7 @@ public final class Tipos {
             case "INT", "INTEGER" -> "INT";
             case "DECIMAL", "NUMERIC" -> "DECIMAL";
             case "FLOAT", "DOUBLE", "REAL" -> "FLOAT";
-            case "TEXT" -> "TEXT";
+            case "TEXT", "VARCHAR" -> "TEXT";
             case "BOOL", "BOOLEAN" -> "BOOL";
             case "DATE" -> "DATE";
             case "TIMESTAMP" -> "TIMESTAMP";
@@ -88,9 +88,9 @@ public final class Tipos {
         };
     }
 
-    // DECIMAL(10,2) -> DECIMAL
+    // DECIMAL(10,2) -> DECIMAL y VARCHAR(10) -> TEXT
     public static String base(String tipo) {
-        return tipo != null && tipo.startsWith("DECIMAL") ? "DECIMAL" : tipo;
+        return tipo == null ? null : tipo.startsWith("DECIMAL") ? "DECIMAL" : tipo.startsWith("VARCHAR") ? "TEXT" : tipo;
     }
 
     public static boolean esNumerico(String tipo) {
@@ -127,7 +127,7 @@ public final class Tipos {
 
             Object convertido = switch (base(tipo)) {
 
-                case "TEXT" -> texto(valor, zona);
+                case "TEXT" -> limitado(texto(valor, zona), tipo);
 
                 case "INT" -> valor instanceof String t ? Integer.valueOf(t.strip())
                         : valor instanceof Boolean b ? (Object) (b ? 1 : 0)
@@ -194,6 +194,22 @@ public final class Tipos {
 
         throw new IllegalArgumentException("No se puede convertir a " + tipo + ": "
                 + original.substring(0, Math.min(original.length(), 60)));
+    }
+
+    // No recorta: se perderían datos sin avisar. Cuenta letras, no bytes
+    private static String limitado(String texto, String tipo) {
+
+        if (!tipo.equals("TEXT")) {
+
+            int maximo = Integer.parseInt(tipo.substring(tipo.indexOf('(') + 1, tipo.length() - 1));
+            int longitud = texto.codePointCount(0, texto.length());
+
+            if (longitud > maximo) {
+                throw new IllegalArgumentException("El texto tiene " + longitud + " caracteres y " + tipo + " admite " + maximo);
+            }
+        }
+
+        return texto;
     }
 
     // null si no es un número

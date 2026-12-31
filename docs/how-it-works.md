@@ -113,10 +113,12 @@ A row is found with two numbers: page and slot. If the row moves inside its page
 - **When a row is deleted**, its space is used again.
 - **If a value does not fit**, it goes to other pages and the row keeps where it starts.
 - **The catalog**, on page 0, remembers which tables, columns, indexes and permissions exist.
+- **The `DEFAULT`** of a column is stored in the catalog as SQL text, and computed on every `INSERT` that does not name it.
+- **A sequence** is a row in the `SYS_SECUENCIAS` table with the next number. `SERIAL` is an `INT` whose `DEFAULT` asks for that number.
 
 The **cache** keeps recently used pages in memory. When it is full, it drops the one that has gone unused the longest.
 
-**Code:** `storage/Page.java`, `storage/RowSerializer.java`, `storage/StorageEngine.java` and `catalog/Catalog.java`.
+**Code:** `interprete/Secuencias.java`, `storage/Page.java`, `storage/RowSerializer.java`, `storage/StorageEngine.java` and `catalog/Catalog.java`.
 
 ## 5. Indexes: the B+ tree
 
@@ -173,7 +175,11 @@ Making sure that something is really on disk is slow. If several clients finish 
 
 When the WAL grows beyond 16 MB, its pages are moved to the file and it starts again empty.
 
-**Code:** `storage/Wal.java` and `storage/Pager.java`.
+### Read before writing
+
+`INSERT INTO t SELECT * FROM t` reads the same table it writes to. If it inserted while reading, it would find its own new rows and never finish. That is why `INSERT` and `UPDATE` compute every row first and only then write the first one. This mistake is famous and is called the *Halloween problem*.
+
+**Code:** `storage/Wal.java`, `storage/Pager.java`, and the `insertar` and `actualizar` methods in `interprete/Interprete.java`.
 
 ## 7. Reading and writing at the same time
 
