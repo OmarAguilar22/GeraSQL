@@ -662,11 +662,18 @@ public class Parser {
         }
 
         expect("VALUES");
+
+        return new Insert(tableName, columnas, lista(this::parseFila), null);
+    }
+
+
+    private List<Expression> parseFila() {
+
         expect("LPAREN");
         List<Expression> valores = lista(this::parseExpresion);
         expect("RPAREN");
 
-        return new Insert(tableName, columnas, valores, null);
+        return valores;
     }
 
 
