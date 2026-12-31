@@ -221,7 +221,9 @@ flowchart TD
 
 If any page changes, the seal changes. And when one is modified, only its path upwards is recomputed, not the whole file.
 
-**Code:** `storage/Cifrado.java`, `storage/Credencial.java` and `storage/Merkle.java`. The `ENCRYPT` function is in `interprete/CurvaEliptica.java`.
+The query log is encrypted in separate files, with its own key stored inside the database. It does not use the WAL, so recording a read never waits for the disk.
+
+**Code:** `storage/Registro.java`, `storage/Cifrado.java`, `storage/Credencial.java` and `storage/Merkle.java`. The `ENCRYPT` function is in `interprete/CurvaEliptica.java`.
 
 ## 9. The server
 

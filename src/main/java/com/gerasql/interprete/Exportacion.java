@@ -13,7 +13,6 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Set;
 import java.util.function.Consumer;
 
 // Escribe la base como instrucciones SQL. No incluye usuarios ni permisos: las contraseñas no se pueden recuperar
@@ -35,7 +34,7 @@ public final class Exportacion {
         StringBuilder trozo = new StringBuilder("-- Copia de GeraSQL. Los datos NO están cifrados\n");
 
         List<TableSchema> tablas = catalog.getSchemas().values().stream()
-                .filter(s -> !Set.of(Rutinas.TABLA, Jobs.TABLA, Esquemas.TABLA).contains(s.getTableName()))
+                .filter(s -> !Rutinas.SISTEMA.contains(s.getTableName()))
                 .sorted(Comparator.comparing(TableSchema::getTableName)).toList();
 
         new Esquemas(catalog, storage).nombres()

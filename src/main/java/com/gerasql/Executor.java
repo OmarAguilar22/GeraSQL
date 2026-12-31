@@ -1,6 +1,7 @@
 package com.gerasql;
 
 import com.gerasql.catalog.Catalog;
+import com.gerasql.catalog.TableSchema;
 import com.gerasql.catalog.User;
 import com.gerasql.interprete.Esquemas;
 import com.gerasql.interprete.Exportacion;
@@ -33,12 +34,15 @@ import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Transaction;
 import com.gerasql.parser.app.Update;
 import com.gerasql.parser.dto.SystemPrivilege;
+import com.gerasql.storage.Blob;
 import com.gerasql.storage.Credencial;
 import com.gerasql.storage.Pager;
+import com.gerasql.storage.Registro;
 import com.gerasql.storage.StorageEngine;
 import com.gerasql.storage.Tipos;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -46,8 +50,11 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -91,6 +98,11 @@ public class Executor implements Conexion {
 
     private Path copiaAnterior;
 
+    private final Registro registro;
+
+    // Hay una nueva sin confirmar
+    private boolean llaveNueva;
+
     private boolean cerrado;
 
     public Executor(Path archivo) {
@@ -100,6 +112,7 @@ public class Executor implements Conexion {
     // testigo: archivo que delata si se restauró una copia antigua, o null
     public Executor(Path archivo, Path testigo) {
         pager = new Pager(archivo, testigo);
+        registro = new Registro(archivo);
     }
 
     public final class Sesion implements Conexion {
@@ -121,6 +134,22 @@ public class Executor implements Conexion {
 
         @Override
         public void execute(String sql, Consumer<String> salida) {
+
+            Instant momento = Instant.now();
+            long inicio = System.nanoTime();
+            String error = null;
+
+            try {
+                procesar(sql, salida);
+            } catch (RuntimeException | Error e) {
+                error = String.valueOf(e.getMessage());
+                throw e;
+            } finally {
+                registro.anotar(momento, usuario, System.nanoTime() - inicio, error, sql);
+            }
+        }
+
+        private void procesar(String sql, Consumer<String> salida) {
 
             Statement stmt = new Parser(Lexer.analizar(sql)).parse();
 
@@ -180,13 +209,13 @@ public class Executor implements Conexion {
                 comprobarVigente(lectura.catalog());
 
                 if (stmt instanceof Export) {
-                    Exportacion.escribir(lectura.catalog(), new StorageEngine(lectura.catalog(), foto), lectura.rutinas(),
+                    Exportacion.escribir(lectura.catalog(), new StorageEngine(lectura.catalog(), foto, registro), lectura.rutinas(),
                             lectura.catalog().buscarUsuario(usuario), salida);
                     return;
                 }
 
                 Interprete lector = new Interprete(
-                        lectura.catalog(), new StorageEngine(lectura.catalog(), foto), lectura.rutinas()
+                        lectura.catalog(), new StorageEngine(lectura.catalog(), foto, registro), lectura.rutinas()
                 );
 
                 lector.setLimite(limite);
@@ -242,7 +271,7 @@ public class Executor implements Conexion {
 
         if (actual == null || actual.version() != foto.versionCatalogo()) {
             Catalog leido = new Catalog(foto);
-            actual = new Lectura(foto.versionCatalogo(), leido, new Rutinas(leido, new StorageEngine(leido, foto)));
+            actual = new Lectura(foto.versionCatalogo(), leido, new Rutinas(leido, new StorageEngine(leido, foto, registro)));
             lectura = actual;
         }
 
@@ -258,6 +287,43 @@ public class Executor implements Conexion {
         if (storage != null) {
             storage.terminada();
         }
+
+        if (llaveNueva) {
+            usarLlaves();
+        }
+    }
+
+    // Prepara el registro de consultas, y sus tablas si aún no existen
+    private void abrirRegistro() {
+
+        if (!catalog.existeTabla(Registro.TABLA)) {
+            catalog.crearTabla(new TableSchema(Registro.TABLA, Registro.COLUMNAS, null));
+            catalog.crearTabla(new TableSchema(Registro.LLAVES, Registro.COLUMNAS_LLAVES, null));
+            cambiarLlaveDelRegistro();
+            confirmarTodo();
+        } else {
+            usarLlaves();
+        }
+    }
+
+    // Las anteriores se conservan: con ellas se lee lo que ya estaba anotado
+    private void cambiarLlaveDelRegistro() {
+        TableSchema tabla = catalog.buscarTabla(Registro.LLAVES);
+        storage.insertar(tabla, List.of(storage.recorrer(tabla).size() + 1, new Blob(Registro.nuevaLlave())));
+        llaveNueva = true;
+    }
+
+    private void usarLlaves() {
+
+        Map<Integer, byte[]> llaves = new HashMap<>();
+
+        for (StorageEngine.Ubicacion ubicacion : storage.recorrer(catalog.buscarTabla(Registro.LLAVES))) {
+            List<Object> fila = ubicacion.fila().getValores();
+            llaves.put((Integer) fila.get(0), ((Blob) fila.get(1)).getBytes());
+        }
+
+        llaveNueva = false;
+        registro.abrir(llaves);
     }
 
     private void confirmarTodo() {
@@ -301,6 +367,7 @@ public class Executor implements Conexion {
         }
 
         abrirMotor(normalizar(nombre), password);
+        abrirRegistro();
         local = new Sesion(ranura, catalog.buscarUsuario(ranura).getCredencial());
 
         return respaldo;
@@ -322,6 +389,7 @@ public class Executor implements Conexion {
 
         abrirMotor(normalizar(nombre), password);
         actualizarCatalogo();
+        abrirRegistro();
         local = new Sesion(ranura, catalog.buscarUsuario(ranura).getCredencial());
 
         return true;
@@ -337,6 +405,7 @@ public class Executor implements Conexion {
         catalog = new Catalog(pager);
         abrirMotor(Pager.SERVIDOR, llave);
         actualizarCatalogo();
+        abrirRegistro();
     }
 
     private void actualizarCatalogo() {
@@ -361,7 +430,7 @@ public class Executor implements Conexion {
     private void abrirMotor(String nombre, char[] password) {
         ranura = nombre;
         clave = password;
-        storage = new StorageEngine(catalog, pager);
+        storage = new StorageEngine(catalog, pager, registro);
         rutinas = new Rutinas(catalog, storage);
         interprete = new Interprete(catalog, storage, rutinas);
         restricciones = new Restricciones(catalog, storage, rutinas, interprete);
@@ -418,6 +487,7 @@ public class Executor implements Conexion {
         pager.cambiarLlave(ranura, clave);
         pager.ponerRanura(Pager.SERVIDOR, llave.toCharArray());
         Pager.guardarSecreto(destino, llave);
+        cambiarLlaveDelRegistro();
         confirmarTodo();
     }
 
@@ -428,6 +498,7 @@ public class Executor implements Conexion {
 
             // Quien tuviera la clave maestra ya no podrá leer nada nuevo
             pager.cambiarLlave(ranura, clave);
+            cambiarLlaveDelRegistro();
 
         } else if (pager.ranura(Pager.SERVIDOR) != null) {
             throw new IllegalArgumentException("Esta base tiene servidor: cambia sus administradores conectado a él");
@@ -545,6 +616,10 @@ public class Executor implements Conexion {
 
         for (Jobs.Job job : pendientes) {
 
+            Instant momento = Instant.now();
+            long inicio = System.nanoTime();
+            String error = null;
+
             try {
 
                 StringBuilder resultado = new StringBuilder();
@@ -561,10 +636,13 @@ public class Executor implements Conexion {
                     pager.vaciarCache();
                 }
 
+                error = String.valueOf(e.getMessage());
                 revertir();
                 jobs.registrar(job.definicion(), "Error: " + e.getMessage(), ahora);
                 confirmarTodo();
             }
+
+            registro.anotar(momento, job.dueno(), System.nanoTime() - inicio, error, "JOB " + job.definicion().nombre());
         }
 
         return pendientes.size();
@@ -601,6 +679,7 @@ public class Executor implements Conexion {
 
     private void revertir() {
 
+        llaveNueva = false;
         pager.rollback();
 
         if (!pager.isFallido()) {
@@ -846,6 +925,12 @@ public class Executor implements Conexion {
             }
 
             case Grant grant -> {
+
+                // Solo lo ven los administradores
+                if (Set.of(Registro.TABLA, Registro.LLAVES).contains(normalizar(grant.tableName()))) {
+                    throw new IllegalArgumentException("No se pueden dar permisos sobre " + grant.tableName());
+                }
+
                 String nombre = normalizar(grant.usuario());
                 catalog.buscarTabla(grant.tableName());
                 catalog.cambiarPrivilegios(nombre, grant.conceder(), grant.privilegios(), grant.tableName());
@@ -886,6 +971,11 @@ public class Executor implements Conexion {
         }
 
         local = null;
-        pager.close();
+
+        try (registro) {
+            pager.close();
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo cerrar el registro de consultas", e);
+        }
     }
 }
