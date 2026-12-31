@@ -9,6 +9,8 @@ RUN useradd --system --user-group --home-dir /var/lib/gerasql --shell /usr/sbin/
     && install -d -m 700 -o gerasql -g gerasql /var/lib/gerasql /var/lib/gerasql/datos /var/lib/gerasql/llave /run/gerasql
 COPY --from=compilar /app/target/gerasql-1.0-SNAPSHOT.jar /opt/gerasql/gerasql.jar
 COPY servidor/docker.sh /opt/gerasql/docker.sh
+RUN printf '#!/bin/sh\nexec java -jar /opt/gerasql/gerasql.jar --conectar "$@"\n' > /usr/local/bin/gerasql \
+    && chmod 755 /usr/local/bin/gerasql
 USER gerasql
 VOLUME /var/lib/gerasql
 EXPOSE 5454

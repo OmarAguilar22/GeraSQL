@@ -71,7 +71,7 @@ Para entrar desde ese equipo:
 
 ```
 sudo usermod -aG gerasql TU_USUARIO
-gerasql-cliente
+gerasql
 ```
 
 Después de `usermod` hay que cerrar la sesión y volver a entrar.
@@ -97,13 +97,41 @@ La segunda orden muestra la huella y la tercera, la clave de red: es lo que pide
 Para abrir la consola:
 
 ```
-docker compose exec gerasql java -jar /opt/gerasql/gerasql.jar --conectar /run/gerasql/socket
+docker compose exec gerasql gerasql
 ```
 
 - `GERASQL_USUARIO` y `GERASQL_PUERTO`, también en `.env`, cambian el usuario y el puerto. El usuario y la contraseña solo se usan la primera vez, al crear la base.
 - `docker compose up -d --build` actualiza el servidor después de cambiar el código.
 - `docker compose down` conserva los datos. **`docker compose down -v` los borra**, junto con la llave.
 - Es para desarrollo: los datos y la llave quedan en el mismo volumen, y la contraseña, en `.env`.
+
+### La consola
+
+El comando `gerasql` es el cliente, como `psql` en PostgreSQL. Lo crea el instalador de Linux; `gerasql-cliente`, su nombre anterior, sigue funcionando.
+
+```
+gerasql                                              # el servidor de este equipo
+gerasql -h 192.168.0.10 -p 5454 -U ana               # otro servidor
+gerasql -U ana -c "SELECT * FROM pedidos"            # ejecuta una consulta y termina
+```
+
+| Opción | Qué indica | Si falta |
+|---|---|---|
+| `-h` | IP o nombre del servidor | `127.0.0.1` si pones `-p`; si no, el socket de este equipo |
+| `-p` | Puerto | `5454` |
+| `-U` | Usuario | Lo pregunta |
+| `-c` | Una instrucción, también `EXPORT DATABASE` | Abre la consola |
+
+Sin instalar, las mismas opciones van detrás de `java -jar gerasql-1.0-SNAPSHOT.jar`.
+
+**En un script**, guarda la contraseña en la variable `GERASQL_CLIENTE_PASSWORD` e indica `-U`. El resultado va a la salida normal y los errores a la de errores, con código de salida 1:
+
+```
+gerasql -U ana -c "SELECT * FROM pedidos" > pedidos.txt
+```
+
+- La contraseña no se puede escribir como opción: la verían los demás usuarios del equipo. Lo mismo pasa con el texto de `-c`, así que no pongas ahí datos secretos.
+- La primera vez que te conectes por red a un servidor, hazlo sin `-c`, para comprobar su huella y guardar la clave de red.
 
 ### Dónde se guarda todo
 
@@ -130,7 +158,7 @@ Abre o crea `gerasql.db` en la carpeta actual.
 | Opción | Qué hace |
 |---|---|
 | *(ninguna)* | Abre `gerasql.db` en la carpeta actual |
-| `--conectar SOCKET` o `--conectar IP:PUERTO` | Se conecta a un servidor |
+| `--conectar SOCKET` o `--conectar IP:PUERTO` | Se conecta a un servidor. Admite las [opciones de la consola](#la-consola) |
 | `--preparar BASE LLAVE` | Prepara una base para el servidor |
 | `--servidor BASE LLAVE SOCKET [IP:PUERTO]` | Arranca el servidor |
 | `--jobs` | Ejecuta las tareas pendientes y termina |
@@ -474,7 +502,7 @@ Para una copia cifrada, cierra la base o detén el servicio y copia el archivo `
 3. En el otro equipo:
 
    ```
-   java -jar gerasql-1.0-SNAPSHOT.jar --conectar 192.168.0.10:5454
+   java -jar gerasql-1.0-SNAPSHOT.jar -h 192.168.0.10 -p 5454
    ```
 
 La primera vez hay que confirmar que la huella coincide y escribir la clave de red. Copia esa clave por un medio seguro, como SSH o una memoria USB. Las dos quedan guardadas en `.gerasql-servidores`, en tu carpeta personal.
