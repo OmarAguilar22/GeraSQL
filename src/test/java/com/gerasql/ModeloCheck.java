@@ -31,6 +31,7 @@ public class ModeloCheck {
         } finally {
             executor.close();
             Files.delete(db);
+            Files.deleteIfExists(Path.of(db + "-log1"));
         }
 
         System.out.println("OK");

@@ -10,12 +10,14 @@ import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.dto.Column;
 import com.gerasql.parser.dto.Privilege;
 import com.gerasql.parser.dto.Routine;
+import com.gerasql.storage.Registro;
 import com.gerasql.storage.StorageEngine;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 // Funciones, procedimientos, triggers y paquetes. Su texto se guarda en una tabla normal,
@@ -23,6 +25,8 @@ import java.util.TreeMap;
 public class Rutinas {
 
     public static final String TABLA = "SYS_OBJETOS";
+
+    static final Set<String> SISTEMA = Set.of(TABLA, Jobs.TABLA, Esquemas.TABLA, Registro.TABLA, Registro.LLAVES);
 
     private static final List<Column> COLUMNAS = List.of(
             new Column("TIPO", "TEXT"),
@@ -217,8 +221,7 @@ public class Rutinas {
 
     // Modificarla a mano dejaría programas que no se pueden cargar
     public static void impedirSistema(String tableName) {
-        if (tableName.equalsIgnoreCase(TABLA) || tableName.equalsIgnoreCase(Jobs.TABLA)
-                || tableName.equalsIgnoreCase(Esquemas.TABLA)) {
+        if (SISTEMA.contains(tableName.toUpperCase(Locale.ROOT))) {
             throw new IllegalArgumentException(tableName + " es una tabla del sistema");
         }
     }
