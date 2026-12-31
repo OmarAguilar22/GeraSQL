@@ -611,6 +611,18 @@ public class Parser {
             avanzarSiPalabra("PRECISION");
         }
 
+        if (palabra(tipo).equals("VARCHAR") && avanzarSi("LPAREN")) {
+
+            Object maximo = numero(expect("NUMBER").getValor());
+            expect("RPAREN");
+
+            if (!(maximo instanceof Integer n && n >= 1)) {
+                throw error("VARCHAR necesita un máximo de caracteres, desde 1");
+            }
+
+            return "VARCHAR(" + maximo + ")";
+        }
+
         if (nombre.equals("DECIMAL") && avanzarSi("LPAREN")) {
 
             Object digitos = numero(expect("NUMBER").getValor());
@@ -635,14 +647,31 @@ public class Parser {
         expect("INTO");
 
         String tableName = nombreTabla();
-        List<String> columnas = peek().getTipo().equals("LPAREN") ? parseColumnas() : List.of();
+        List<String> columnas = peek().getTipo().equals("LPAREN") && !esSelectEntreParentesis()
+                ? parseColumnas() : List.of();
+
+        if (esSelectEntreParentesis()) {
+            advance();
+            Select select = parseSelect();
+            expect("RPAREN");
+            return new Insert(tableName, columnas, null, select);
+        }
+
+        if (peek().getTipo().equals("SELECT")) {
+            return new Insert(tableName, columnas, null, parseSelect());
+        }
 
         expect("VALUES");
         expect("LPAREN");
         List<Expression> valores = lista(this::parseExpresion);
         expect("RPAREN");
 
-        return new Insert(tableName, columnas, valores);
+        return new Insert(tableName, columnas, valores, null);
+    }
+
+
+    private boolean esSelectEntreParentesis() {
+        return peek().getTipo().equals("LPAREN") && tokens.get(posicion + 1).getTipo().equals("SELECT");
     }
 
 

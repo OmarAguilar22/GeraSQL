@@ -10,12 +10,16 @@ public class Insert implements Statement {
 
     // Vacía si no se indicaron: todas, en el orden de la tabla
     private final List<String> columnas;
-    private final List<Expression> valores;
 
-    public Insert(String tableName, List<String> columnas, List<Expression> valores) {
+    // Uno de los dos es null
+    private final List<Expression> valores;
+    private final Select select;
+
+    public Insert(String tableName, List<String> columnas, List<Expression> valores, Select select) {
         this.tableName = tableName;
         this.columnas = columnas;
         this.valores = valores;
+        this.select = select;
     }
 
     public String getTableName() {
@@ -30,8 +34,12 @@ public class Insert implements Statement {
         return valores;
     }
 
+    public Select getSelect() {
+        return select;
+    }
+
     @Override
     public String toString() {
-        return "INSERT INTO " + tableName + " VALUES " + valores;
+        return "INSERT INTO " + tableName + (select == null ? " VALUES " + valores : " " + select);
     }
 }

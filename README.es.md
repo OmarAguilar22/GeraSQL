@@ -133,7 +133,8 @@ Una comilla dentro de un texto se escribe doble.
 | `INT` | `INTEGER` | Entero de 32 bits |
 | `DECIMAL(p,s)` | `NUMERIC` | Exacto, hasta 38 dígitos. Para dinero |
 | `FLOAT` | `DOUBLE`, `REAL` | Aproximado, 64 bits |
-| `TEXT` | | Texto Unicode |
+| `TEXT` | `VARCHAR` | Texto Unicode |
+| `VARCHAR(n)` | | Texto de hasta `n` caracteres. Si es más largo, da error |
 | `BOOLEAN` | `BOOL` | `TRUE` o `FALSE` |
 | `DATE` | | `'2024-05-10'` |
 | `TIMESTAMP` | | Fecha y hora sin zona |
@@ -186,6 +187,18 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 - Para conocer el número antes de insertar, pídelo con `SELECT NEXTVAL('productos_id_seq')` e insértalo tú.
 - Solo el dueño de una secuencia o un administrador puede usar `NEXTVAL`. Para insertar en la tabla no hace falta ese permiso.
 - `SERIAL` y `DEFAULT` solo se pueden poner al crear la tabla.
+
+### Insertar y actualizar con una consulta
+
+```sql
+CREATE TABLE archivo (id INT PRIMARY KEY, nombre VARCHAR(50));
+INSERT INTO archivo (id, nombre) SELECT id, nombre FROM productos WHERE activo = TRUE;
+UPDATE archivo SET nombre = (SELECT UPPER(p.nombre) FROM productos p WHERE p.id = archivo.id) WHERE id IN (SELECT id FROM productos);
+```
+
+- **`INSERT`** añade todas las filas del `SELECT` o ninguna.
+- **`UPDATE`** admite un `SELECT` entre paréntesis en `SET` y en `WHERE`. En `SET` debe dar una sola columna y como máximo una fila. Si no encuentra ninguna, guarda `NULL`: el `WHERE` del ejemplo evita que ocurra.
+- Hace falta permiso de `SELECT` en las tablas que se leen.
 
 ### Esquemas
 
