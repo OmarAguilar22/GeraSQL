@@ -1,40 +1,50 @@
 <p align="center">
-  <img src="logo/gerasql.png" alt="Logo de GeraSQL" width="280">
+  <img src="logo/gerasql.png" alt="GeraSQL logo" width="280">
 </p>
+
+<p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
 
 # GeraSQL
 
-Motor de base de datos SQL escrito en Java 21, sin dependencias. Pensado para proyectos pequeños: funciona como un archivo local, dentro de tu programa Java o como servidor para varios equipos.
+A SQL database engine written in Java 21, with no dependencies. It is meant for small projects: it runs as a local file, inside your Java program, or as a server for several computers.
 
-- **Cifrado siempre:** cada página del archivo va con AES-256-GCM.
-- **Transacciones:** `BEGIN`, `COMMIT` y `ROLLBACK`, con recuperación tras un corte. Leer no espera a quien escribe.
-- **SQL:** `JOIN` de todos los tipos, subconsultas, índices, claves foráneas, funciones, procedimientos, paquetes, triggers y tareas programadas.
-- **Tipos:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, fechas con zona horaria y texto en cualquier idioma.
-- **Usuarios y permisos** por tabla y por tipo de objeto.
+- **Always encrypted:** every page of the file uses AES-256-GCM.
+- **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`, with crash recovery. Reads never wait for writes.
+- **SQL:** inner, left, right and full joins, subqueries, indexes, foreign keys, functions, procedures, packages, triggers and scheduled jobs.
+- **Types:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, dates with time zones, and text in any language.
+- **Users and permissions** per table and per kind of object.
 
-## Contenido
+The console and its error messages are in Spanish.
 
-- [Instalación](#instalación)
-- [Primeros pasos](#primeros-pasos)
-- [Guía de SQL](#guía-de-sql)
-- [Programas](#programas)
-- [Usuarios y permisos](#usuarios-y-permisos)
-- [Cifrado](#cifrado)
-- [Copias de seguridad](#copias-de-seguridad)
-- [Conectarse desde otro equipo](#conectarse-desde-otro-equipo)
-- [Usarlo desde Java](#usarlo-desde-java)
-- [Límites](#límites)
-- [Desarrollo](#desarrollo)
+The `master` branch is always the stable version. To download it:
 
-## Instalación
+```
+git clone https://github.com/OmarAguilar22/GeraSQL.git
+```
 
-Primero se compila. Hace falta un JDK 21 y Maven:
+## Contents
+
+- [Installation](#installation)
+- [Getting started](#getting-started)
+- [SQL guide](#sql-guide)
+- [Stored programs](#stored-programs)
+- [Users and permissions](#users-and-permissions)
+- [Encryption](#encryption)
+- [Backups](#backups)
+- [Connecting from another computer](#connecting-from-another-computer)
+- [Using it from Java](#using-it-from-java)
+- [Limits](#limits)
+- [Development](#development)
+
+## Installation
+
+Build it first. You need JDK 21 and Maven:
 
 ```
 mvn package
 ```
 
-Esto crea `target/gerasql-1.0-SNAPSHOT.jar`.
+This creates `target/gerasql-1.0-SNAPSHOT.jar`.
 
 ### Windows
 
@@ -42,67 +52,67 @@ Esto crea `target/gerasql-1.0-SNAPSHOT.jar`.
 powershell -ExecutionPolicy Bypass -File servidor\instalar.ps1
 ```
 
-Crea `GeraSQL.exe` y su acceso en el menú Inicio. No necesita permisos de administrador. La base queda en `C:\ProgramData\GeraSQL\datos`, una carpeta que solo pueden abrir tu usuario y los administradores. Para actualizar, ejecútalo otra vez: no toca los datos.
+Creates `GeraSQL.exe` and its Start menu entry. It does not need administrator rights. The database is stored in `C:\ProgramData\GeraSQL\datos`, a folder that only your user and administrators can open. To update, run it again: it does not touch your data.
 
-### Linux, como servicio
+### Linux, as a service
 
-Necesita systemd y Java 21. Copia al servidor el jar, `servidor/instalar.sh` y `servidor/gerasql.png`, los tres en la misma carpeta:
+It needs systemd and Java 21. Copy the jar, `servidor/instalar.sh` and `servidor/gerasql.png` to the server, all three in the same folder:
 
 ```
 sudo bash instalar.sh gerasql-1.0-SNAPSHOT.jar
 sudo bash instalar.sh gerasql-1.0-SNAPSHOT.jar 192.168.0.10:5454
 ```
 
-La primera forma solo acepta conexiones del mismo equipo; la segunda, también por red en esa IP y puerto. La primera vez pide el usuario y la contraseña del administrador.
+The first form only accepts connections from the same computer; the second one also accepts them over the network, on that IP and port. The first time, it asks for the administrator's user name and password.
 
-Para entrar desde ese equipo:
+To log in from that computer:
 
 ```
-sudo usermod -aG gerasql TU_USUARIO
+sudo usermod -aG gerasql YOUR_USER
 gerasql-cliente
 ```
 
-Después de `usermod` hay que cerrar la sesión y volver a entrar.
+After `usermod` you have to log out and back in.
 
-### Dónde se guarda todo
+### Where everything is stored
 
-Las rutas siguen el esquema habitual de MariaDB y MySQL:
+The paths follow the usual MariaDB and MySQL layout:
 
-| Qué | Linux | Windows |
+| What | Linux | Windows |
 |---|---|---|
-| Datos | `/var/lib/gerasql/datos` | `C:\ProgramData\GeraSQL\datos` |
-| Llave, certificado y clave de red | `/var/lib/gerasql/llave` | *(solo en modo servidor)* |
-| Programa | `/opt/gerasql` | `%LOCALAPPDATA%\Programs\GeraSQL` |
-| Socket local | `/run/gerasql/socket` | |
-| Registro | `journalctl -u gerasql` | |
+| Data | `/var/lib/gerasql/datos` | `C:\ProgramData\GeraSQL\datos` |
+| Server key, certificate and network key | `/var/lib/gerasql/llave` | *(server mode only)* |
+| Program | `/opt/gerasql` | `%LOCALAPPDATA%\Programs\GeraSQL` |
+| Local socket | `/run/gerasql/socket` | |
+| Log | `journalctl -u gerasql` | |
 
-En Linux, los datos y la llave solo los puede leer el usuario `gerasql`, que no puede iniciar sesión, y root. No guardes las copias de la base junto a las de la llave: quien tenga las dos puede leer los datos.
+On Linux, only root and the `gerasql` user, which cannot log in, can read the data and the key. Do not keep backups of the database next to backups of the key: anyone who has both can read the data.
 
-### Sin instalar
+### Without installing
 
 ```
 java -jar target/gerasql-1.0-SNAPSHOT.jar
 ```
 
-Abre o crea `gerasql.db` en la carpeta actual.
+Opens or creates `gerasql.db` in the current folder.
 
-| Opción | Qué hace |
+| Option | What it does |
 |---|---|
-| *(ninguna)* | Abre `gerasql.db` en la carpeta actual |
-| `--conectar SOCKET` o `--conectar IP:PUERTO` | Se conecta a un servidor |
-| `--preparar BASE LLAVE` | Prepara una base para el servidor |
-| `--servidor BASE LLAVE SOCKET [IP:PUERTO]` | Arranca el servidor |
-| `--jobs` | Ejecuta las tareas pendientes y termina |
+| *(none)* | Opens `gerasql.db` in the current folder |
+| `--conectar SOCKET` or `--conectar IP:PORT` | Connects to a server |
+| `--preparar DATABASE KEY` | Prepares a database for the server |
+| `--servidor DATABASE KEY SOCKET [IP:PORT]` | Starts the server |
+| `--jobs` | Runs the pending jobs and exits |
 
-## Primeros pasos
+## Getting started
 
-La primera vez se crea el administrador. La contraseña debe tener al menos 12 caracteres. **Si se pierden todas las contraseñas de administrador, los datos no se pueden recuperar.**
+The first time, you create the administrator. The password must have at least 12 characters. **If every administrator password is lost, the data cannot be recovered.**
 
-En la consola:
+In the console:
 
-- Cada instrucción va en una línea.
-- Las funciones, procedimientos, paquetes y triggers pueden ocupar varias. Se terminan con `/` en una línea aparte.
-- `.exit` sale.
+- Each statement goes on one line.
+- Functions, procedures, packages and triggers can span several lines. End them with `/` on its own line.
+- `.exit` quits.
 
 ```sql
 CREATE TABLE clientes (id INT PRIMARY KEY, nombre TEXT NOT NULL, alta DATE);
@@ -111,29 +121,29 @@ INSERT INTO clientes VALUES (2, 'Ana O''Hara', CURRENT_DATE);
 SELECT nombre, alta FROM clientes WHERE id = 1;
 ```
 
-Una comilla dentro de un texto se escribe doble.
+To write a quote inside a text, double it.
 
-## Guía de SQL
+## SQL guide
 
-### Tipos
+### Types
 
-| Tipo | También | Contenido |
+| Type | Also | Contents |
 |---|---|---|
-| `INT` | `INTEGER` | Entero de 32 bits |
-| `DECIMAL(p,s)` | `NUMERIC` | Exacto, hasta 38 dígitos. Para dinero |
-| `FLOAT` | `DOUBLE`, `REAL` | Aproximado, 64 bits |
-| `TEXT` | | Texto Unicode |
-| `BOOLEAN` | `BOOL` | `TRUE` o `FALSE` |
+| `INT` | `INTEGER` | 32-bit integer |
+| `DECIMAL(p,s)` | `NUMERIC` | Exact, up to 38 digits. Use it for money |
+| `FLOAT` | `DOUBLE`, `REAL` | Approximate, 64-bit |
+| `TEXT` | | Unicode text |
+| `BOOLEAN` | `BOOL` | `TRUE` or `FALSE` |
 | `DATE` | | `'2024-05-10'` |
-| `TIMESTAMP` | | Fecha y hora sin zona |
-| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Momento exacto, se muestra en la zona de la sesión |
-| `UUID` | | `GEN_RANDOM_UUID()` crea uno |
-| `JSON` | `JSONB` | Se comprueba al guardarlo |
+| `TIMESTAMP` | | Date and time without a zone |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Exact moment, shown in the session's time zone |
+| `UUID` | | `GEN_RANDOM_UUID()` creates one |
+| `JSON` | `JSONB` | Validated when stored |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
 
-Un valor puede ocupar hasta 16 MB. `CAST(valor AS TIPO)` convierte entre tipos.
+A value can take up to 16 MB. `CAST(value AS TYPE)` converts between types.
 
-### Tablas, claves e índices
+### Tables, keys and indexes
 
 ```sql
 CREATE TABLE pedidos (id INT PRIMARY KEY, cliente INT REFERENCES clientes(id) ON DELETE CASCADE, total DECIMAL(10,2), datos JSON);
@@ -145,9 +155,9 @@ UPDATE pedidos SET total = total * 1.16 WHERE id = 11;
 DELETE FROM pedidos WHERE total < 1;
 ```
 
-A una tabla que ya existe se le añaden claves con `ALTER TABLE t ADD PRIMARY KEY (columna)` y `ALTER TABLE t ADD FOREIGN KEY (columna) REFERENCES otra (columna)`.
+To add keys to an existing table, use `ALTER TABLE t ADD PRIMARY KEY (column)` and `ALTER TABLE t ADD FOREIGN KEY (column) REFERENCES other (column)`.
 
-### Consultas
+### Queries
 
 ```sql
 SELECT c.nombre, COUNT(p.id) AS pedidos, SUM(p.total) AS total FROM clientes c LEFT JOIN pedidos p ON p.cliente = c.id GROUP BY c.nombre HAVING COUNT(*) > 0 ORDER BY c.nombre LIMIT 10 OFFSET 0;
@@ -158,13 +168,13 @@ SELECT nombre FROM clientes WHERE nombre LIKE 'Jos%' ORDER BY nombre COLLATE 'es
 EXPLAIN SELECT * FROM pedidos WHERE id = 10;
 ```
 
-- `JOIN`, `LEFT JOIN`, `RIGHT JOIN` y `FULL JOIN`.
-- En `LIKE`, `%` es cualquier texto y `_` un carácter. `\` delante les quita ese significado. Distingue mayúsculas y acentos.
-- `COLLATE 'es'` ordena con las reglas de un idioma.
-- `EXPLAIN` muestra cómo se buscarán las filas y qué índices se usan.
-- Entre enteros la división es entera: `7 / 2` da 3 y `7 / 2.0` da 3.5.
+- `JOIN`, `LEFT JOIN`, `RIGHT JOIN` and `FULL JOIN`.
+- In `LIKE`, `%` is any text and `_` is one character. A `\` before them removes that meaning. It is case and accent sensitive.
+- `COLLATE 'es'` sorts by the rules of a language.
+- `EXPLAIN` shows how rows will be found and which indexes are used.
+- Division between integers is integer division: `7 / 2` is 3 and `7 / 2.0` is 3.5.
 
-### Fechas y zonas horarias
+### Dates and time zones
 
 ```sql
 SET TIME ZONE 'America/Mexico_City';
@@ -173,7 +183,7 @@ SELECT DATE '2024-12-31' - DATE '2024-01-01';
 SELECT NOW() AT TIME ZONE 'Asia/Tokyo';
 ```
 
-La zona se elige en cada sesión. Si no, se usa la del equipo donde está la base.
+The zone is set per session. By default it is the one of the computer that holds the database.
 
 ### JSON
 
@@ -181,20 +191,20 @@ La zona se elige en cada sesión. Si no, se usa la del equipo donde está la bas
 SELECT datos ->> 'envio', datos -> 'articulos' ->> 0 FROM pedidos WHERE id = 10;
 ```
 
-`->` devuelve JSON y `->>` texto. La posición en una lista empieza en 0.
+`->` returns JSON and `->>` returns text. List positions start at 0.
 
-### Funciones incluidas
+### Built-in functions
 
-| Función | Resultado |
+| Function | Result |
 |---|---|
-| `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` | Agregados |
-| `UPPER(t)`, `LOWER(t)`, `UNACCENT(t)` | Mayúsculas, minúsculas y texto sin acentos |
-| `LENGTH(v)` | Caracteres de un texto o bytes de un `BLOB` |
-| `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE` | Momento y fecha actuales |
-| `GEN_RANDOM_UUID()` | Un `UUID` nuevo |
-| `GEN_KEY_PAIR()`, `ENCRYPT(t, publica)`, `DECRYPT(b, privada)` | [Cifrado de valores](#cifrar-un-valor) |
+| `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` | Aggregates |
+| `UPPER(t)`, `LOWER(t)`, `UNACCENT(t)` | Upper case, lower case and text without accents |
+| `LENGTH(v)` | Characters in a text or bytes in a `BLOB` |
+| `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE` | Current moment and date |
+| `GEN_RANDOM_UUID()` | A new `UUID` |
+| `GEN_KEY_PAIR()`, `ENCRYPT(t, public)`, `DECRYPT(b, private)` | [Value encryption](#encrypting-a-value) |
 
-### Transacciones
+### Transactions
 
 ```sql
 BEGIN;
@@ -202,13 +212,13 @@ UPDATE pedidos SET total = 0 WHERE id = 11;
 ROLLBACK;
 ```
 
-`COMMIT` guarda los cambios. Sin `BEGIN`, cada instrucción es su propia transacción.
+`COMMIT` saves the changes. Without `BEGIN`, each statement is its own transaction.
 
-## Programas
+## Stored programs
 
-### Funciones y procedimientos
+### Functions and procedures
 
-Una función devuelve un valor y no puede modificar datos. Un procedimiento sí puede. `RAISE` detiene el programa con un error y deshace sus cambios.
+A function returns a value and cannot modify data. A procedure can. `RAISE` stops the program with an error and undoes its changes.
 
 ```sql
 CREATE FUNCTION con_iva(importe DECIMAL(10,2)) RETURNS DECIMAL(10,2) AS
@@ -230,9 +240,9 @@ CALL pedir(12, 2, 100);
 SELECT con_iva(50);
 ```
 
-También hay `DECLARE`, `SET`, `IF ... ELSEIF ... ELSE`, `WHILE ... DO ... END WHILE`, `FOR`, parámetros `OUT` y cursores con `OPEN` y `FETCH`. `CREATE OR REPLACE` sustituye un programa que ya existe.
+There are also `DECLARE`, `SET`, `IF ... ELSEIF ... ELSE`, `WHILE ... DO ... END WHILE`, `FOR`, `OUT` parameters, and cursors with `OPEN` and `FETCH`. `CREATE OR REPLACE` replaces an existing program.
 
-### Paquetes
+### Packages
 
 ```sql
 CREATE PACKAGE ventas AS
@@ -256,9 +266,9 @@ INSERT INTO pedidos (id, total) VALUES (13, 10);
 SELECT que FROM bitacora;
 ```
 
-Pueden ser `BEFORE` o `AFTER`, de `INSERT`, `UPDATE` o `DELETE`. `NEW` es la fila nueva y `OLD` la anterior.
+They can be `BEFORE` or `AFTER`, on `INSERT`, `UPDATE` or `DELETE`. `NEW` is the new row and `OLD` the previous one.
 
-### Tareas programadas
+### Scheduled jobs
 
 ```sql
 CREATE JOB limpiar SCHEDULE '0 3 * * *' AS DELETE FROM bitacora;
@@ -266,9 +276,9 @@ SELECT * FROM SYS_JOBS;
 DROP JOB limpiar;
 ```
 
-El horario es como en cron: minuto, hora, día, mes y día de la semana. Solo se ejecutan con la base abierta o el servidor en marcha.
+The schedule works like cron: minute, hour, day, month and day of the week. Jobs only run while the database is open or the server is running.
 
-## Usuarios y permisos
+## Users and permissions
 
 ```sql
 CREATE USER ana PASSWORD 'una-clave-larga';
@@ -279,67 +289,67 @@ ALTER USER ana PASSWORD 'otra-clave-larga';
 DROP USER ana;
 ```
 
-`CREATE USER ... PASSWORD '...' ADMIN` crea un administrador. Los demás solo pueden entrar a través del servidor, no abriendo el archivo. Los permisos de creación son `TABLE`, `PROCEDURE`, `TRIGGER` y `JOB`.
+`CREATE USER ... PASSWORD '...' ADMIN` creates an administrator. Other users can only log in through the server, not by opening the file. The creation permissions are `TABLE`, `PROCEDURE`, `TRIGGER` and `JOB`.
 
-## Cifrado
+## Encryption
 
-| Qué | Cómo |
+| What | How |
 |---|---|
-| El archivo de la base | AES-256-GCM en cada página. Detecta si alguien lo modifica |
-| La conexión por red | TLS 1.3 y, dentro, AES-256-GCM con una clave de red que nunca se envía |
-| Un valor concreto | X25519 (curva elíptica) y AES-256-GCM |
+| The database file | AES-256-GCM on every page. Detects tampering |
+| The network connection | TLS 1.3 and, inside it, AES-256-GCM with a network key that is never sent |
+| A single value | X25519 (elliptic curve) and AES-256-GCM |
 
-Se considera que AES-256 resiste a los ordenadores cuánticos. Las curvas elípticas no: un valor cifrado con `ENCRYPT` está protegido frente a ellos mientras siga dentro de la base, pero no si se saca de ella.
+AES-256 is considered resistant to quantum computers. Elliptic curves are not: a value encrypted with `ENCRYPT` is protected against them while it stays inside the database, but not once it is taken out.
 
-### Cifrar un valor
+### Encrypting a value
 
-`GEN_KEY_PAIR()` devuelve un par de claves. Se cifra con la pública y solo se descifra con la privada:
+`GEN_KEY_PAIR()` returns a key pair: `publica` is the public key and `privada` the private one. You encrypt with the public key, and only the private key can decrypt:
 
 ```
 SELECT GEN_KEY_PAIR();
 CREATE TABLE tarjetas (id INT PRIMARY KEY, numero BLOB);
-INSERT INTO tarjetas VALUES (1, ENCRYPT('4111 1111', 'CLAVE_PUBLICA'));
-SELECT DECRYPT(numero, 'CLAVE_PRIVADA') FROM tarjetas;
+INSERT INTO tarjetas VALUES (1, ENCRYPT('4111 1111', 'PUBLIC_KEY'));
+SELECT DECRYPT(numero, 'PRIVATE_KEY') FROM tarjetas;
 ```
 
-La base no guarda la clave privada. Consérvala en otro sitio: sin ella, esos datos no se recuperan. No se puede buscar por el contenido de una columna cifrada.
+The database does not store the private key. Keep it somewhere else: without it, that data cannot be recovered. You cannot search by the contents of an encrypted column.
 
-## Copias de seguridad
+## Backups
 
-Desde la consola, como administrador:
+From the console, as an administrator:
 
 ```
 EXPORT DATABASE TO 'copia.sql';
 IMPORT DATABASE FROM 'copia.sql';
 ```
 
-- El archivo se crea en el equipo desde el que te conectas y **no está cifrado**.
-- Incluye tablas, datos, índices, claves, programas y tareas. No incluye usuarios ni permisos.
-- La importación es todo o nada, y debe caber en memoria.
+- The file is created on the computer you connect from, and it **is not encrypted**.
+- It includes tables, data, indexes, keys, programs and jobs. It does not include users or permissions.
+- The import is all or nothing, and it must fit in memory.
 
-Para una copia cifrada, cierra la base o detén el servicio y copia el archivo `.db`. Si usas el servidor, copia también la carpeta de la llave, en otro sitio.
+For an encrypted backup, close the database or stop the service and copy the `.db` file. If you use the server, also copy the key folder, to a different place.
 
-## Conectarse desde otro equipo
+## Connecting from another computer
 
-1. Instala el servidor indicando su IP y puerto, y abre ese puerto en el cortafuegos solo para tu red.
-2. En el servidor, consulta la huella y la clave de red:
+1. Install the server with its IP and port, and open that port in the firewall for your network only.
+2. On the server, look up the fingerprint and the network key:
 
    ```
    sudo journalctl -u gerasql | grep huella
    sudo cat /var/lib/gerasql/llave/llave.red
    ```
 
-3. En el otro equipo:
+3. On the other computer:
 
    ```
    java -jar gerasql-1.0-SNAPSHOT.jar --conectar 192.168.0.10:5454
    ```
 
-La primera vez hay que confirmar que la huella coincide y escribir la clave de red. Copia esa clave por un medio seguro, como SSH o una memoria USB. Las dos quedan guardadas en `.gerasql-servidores`, en tu carpeta personal.
+The first time, you have to confirm that the fingerprint matches and type the network key. Copy that key over a safe channel, such as SSH or a USB drive. Both are saved in `.gerasql-servidores`, in your home folder.
 
-## Usarlo desde Java
+## Using it from Java
 
-Con el jar en el classpath. La base en un archivo:
+With the jar on the classpath. A database in a file:
 
 ```java
 try (Executor base = new Executor(Path.of("tienda.db"))) {
@@ -356,7 +366,7 @@ try (Executor base = new Executor(Path.of("tienda.db"))) {
 }
 ```
 
-O conectado a un servidor:
+Or connected to a server, where `huella` is its fingerprint and `claveDeRed` its network key:
 
 ```java
 try (Cliente cliente = new Cliente(new InetSocketAddress("192.168.0.10", 5454), huella, claveDeRed)) {
@@ -366,33 +376,35 @@ try (Cliente cliente = new Cliente(new InetSocketAddress("192.168.0.10", 5454), 
 }
 ```
 
-El resultado es texto y todavía no hay parámetros. **No pegues en el SQL datos escritos por un usuario:** permitiría una inyección SQL.
+The result is text, and there are no parameters yet. **Do not paste data typed by a user into the SQL:** it would allow SQL injection.
 
-## Límites
+## Limits
 
-- Escribe una sola transacción a la vez; las demás esperan.
-- Una transacción debe caber en memoria.
-- Al abrir, se lee el archivo entero para comprobarlo.
-- `LIKE` recorre toda la tabla. Las columnas JSON no admiten índice.
-- No hay `UNION`, `CASE`, `BETWEEN`, `DISTINCT` ni controlador JDBC.
+- Only one transaction writes at a time; the others wait.
+- A transaction must fit in memory.
+- Opening the database reads the whole file to verify it.
+- `LIKE` scans the whole table. JSON columns cannot be indexed.
+- There is no `UNION`, `CASE`, `BETWEEN`, `DISTINCT` or JDBC driver.
 
-## Desarrollo
+## Development
 
-| Carpeta | Contenido |
+| Folder | Contents |
 |---|---|
-| `lexer`, `parser` | Convierten el SQL en instrucciones |
-| `interprete` | Planifica y ejecuta consultas y programas |
-| `catalog` | Tablas, índices, usuarios y permisos |
-| `storage` | Páginas, cifrado, WAL y árbol B+ |
-| `servidor` | Instaladores e iconos |
+| `lexer`, `parser` | Turn SQL into statements |
+| `interprete` | Plans and runs queries and programs |
+| `catalog` | Tables, indexes, users and permissions |
+| `storage` | Pages, encryption, WAL and B+ tree |
+| `servidor` | Installers and icons |
 
-Las pruebas son programas con `main` en `src/test`. Cada una escribe `OK` si todo va bien:
+The tests are programs with a `main` method in `src/test`. Each one prints `OK` if everything is fine:
 
 ```
 mvn test-compile
 java -cp "target/classes;target/test-classes" com.gerasql.SqlCheck
 ```
 
-En Linux, el separador es `:` en vez de `;`.
+On Linux, the separator is `:` instead of `;`.
 
-No subas al repositorio archivos `.db`, copias `.sql` ni la carpeta de la llave.
+Work goes from `feature/trabajo` to `develop`, then to `release/qa` for testing, and reaches `master` once it is stable.
+
+Do not commit `.db` files, `.sql` backups or the key folder.
