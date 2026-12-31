@@ -179,7 +179,7 @@ public class Interprete {
     }
 
     // SELECT, EXPLAIN, INSERT, UPDATE, DELETE o CALL. El resultado se entrega por partes
-    public void ejecutar(Statement stmt, User usuario, ZoneId zona, Consumer<String> salida) {
+    public void ejecutar(Statement stmt, User usuario, ZoneId zona, boolean json, Consumer<String> salida) {
 
         this.zona = zona;
         ahora = Instant.now().truncatedTo(ChronoUnit.MICROS);
@@ -190,7 +190,7 @@ public class Interprete {
         Contexto contexto = new Contexto(List.of(usuario), false, 0, null, null, null);
 
         if (stmt instanceof Select select) {
-            mostrar(compilar(select, null, contexto), salida);
+            mostrar(compilar(select, null, contexto), json, salida);
         } else if (stmt instanceof Explain explain) {
             salida.accept(String.join("\n", compilar(explain.select(), null, contexto).plan()));
         } else {
@@ -199,13 +199,14 @@ public class Interprete {
     }
 
     // Junta las filas en trozos: ni una a una, ni todas en memoria
-    private void mostrar(Consulta consulta, Consumer<String> salida) {
+    private void mostrar(Consulta consulta, boolean json, Consumer<String> salida) {
 
-        StringBuilder trozo = new StringBuilder(QueryResult.encabezado(consulta.columnas()));
+        StringBuilder trozo = new StringBuilder(
+                json ? QueryResult.encabezadoJson(consulta.columnas()) : QueryResult.encabezado(consulta.columnas()));
 
         consulta.recorrido().accept(fila -> {
 
-            trozo.append(QueryResult.fila(fila, zona));
+            trozo.append(json ? QueryResult.filaJson(fila, zona) : QueryResult.fila(fila, zona));
 
             if (trozo.length() > TROZO) {
                 salida.accept(trozo.toString());
@@ -294,7 +295,7 @@ public class Interprete {
 
     private String consultar(Select select, Contexto contexto) {
         StringBuilder texto = new StringBuilder();
-        mostrar(compilar(select, contexto.ambito(), contexto), texto::append);
+        mostrar(compilar(select, contexto.ambito(), contexto), false, texto::append);
         return texto.toString();
     }
 

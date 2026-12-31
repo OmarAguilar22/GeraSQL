@@ -482,6 +482,20 @@ try (Cliente cliente = new Cliente(new InetSocketAddress("192.168.0.10", 5454), 
 
 The result is text, and there are no parameters yet. **Do not paste data typed by a user into the SQL:** it would allow SQL injection.
 
+## Using it from other languages
+
+Each language has its own connector, in a separate repository. They connect to the server over the network.
+
+| Language | Repository |
+|---|---|
+| Node.js | `gerasql-node` |
+
+To write another one, the protocol is in [How it works inside](docs/how-it-works.md#the-protocol). `ConectorCheck` starts a server and runs a connector's tests against it:
+
+```
+java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../gerasql-node/prueba.mjs
+```
+
 ## Limits
 
 - The query log is always on: it cannot be turned off. A power cut can lose its last entries, but not your data.

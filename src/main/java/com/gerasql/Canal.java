@@ -14,9 +14,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
 
 // Mensajes entre cliente y servidor: longitud y texto en UTF-8.
-// El cliente envía usuario y contraseña, y luego instrucciones. Cada respuesta son cero o más partes
+// El cliente envía el saludo, usuario y contraseña, y luego instrucciones. Cada respuesta son cero o más partes
 // [ PARTE | texto ] y termina con [ CORRECTA o ERROR | en transacción | texto ]
 class Canal implements AutoCloseable {
+
+    // El saludo elige cómo llegan los resultados: como los muestra la consola, o en JSON para los conectores.
+    // Cambiar el número si un conector anterior dejaría de entender al servidor
+    static final String SALUDO_TEXTO = "GeraSQL/1 texto";
+    static final String SALUDO_JSON = "GeraSQL/1 json";
 
     // Un cliente no debe poder reservar la memoria que quiera en el servidor, y menos sin identificarse
     static final int MAX_CREDENCIAL = 1024;
