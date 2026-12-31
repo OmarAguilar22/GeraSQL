@@ -1,0 +1,16 @@
+services:
+  gerasql:
+    build: .
+    image: gerasql
+    environment:
+      GERASQL_USUARIO: ${GERASQL_USUARIO:-admin}
+      GERASQL_PASSWORD: ${GERASQL_PASSWORD:?Escribe GERASQL_PASSWORD en el archivo .env}
+    ports:
+      # Solo desde este equipo
+      - "127.0.0.1:${GERASQL_PUERTO:-5454}:5454"
+    volumes:
+      - gerasql:/var/lib/gerasql
+    restart: unless-stopped
+
+volumes:
+  gerasql:

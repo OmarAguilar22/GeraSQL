@@ -36,6 +36,7 @@ Want to learn how a database is built? Read **[How GeraSQL works inside](docs/ho
 - [Backups](#backups)
 - [Connecting from another computer](#connecting-from-another-computer)
 - [Using it from Java](#using-it-from-java)
+- [Using it from other languages](#using-it-from-other-languages)
 - [Limits](#limits)
 - [Development](#development)
 
@@ -76,6 +77,35 @@ gerasql-cliente
 ```
 
 After `usermod` you have to log out and back in.
+
+### With Docker, for development
+
+You don't need Java or Maven. Create a `.env` file in the project folder with the administrator's password, at least 12 characters long:
+
+```
+GERASQL_PASSWORD='your password'
+```
+
+And start the server:
+
+```
+docker compose up -d
+docker compose logs gerasql
+docker compose exec gerasql cat /var/lib/gerasql/llave/llave.red
+```
+
+The second command shows the fingerprint and the third one, the network key: that is what the connectors ask for, along with the user `admin` and its password. The server listens on `127.0.0.1:5454`, only for this computer.
+
+To open the console:
+
+```
+docker compose exec gerasql java -jar /opt/gerasql/gerasql.jar --conectar /run/gerasql/socket
+```
+
+- `GERASQL_USUARIO` and `GERASQL_PUERTO`, also in `.env`, change the user and the port. The user and password are only used the first time, when the database is created.
+- `docker compose up -d --build` updates the server after changing the code.
+- `docker compose down` keeps the data. **`docker compose down -v` deletes it**, along with the key.
+- It is meant for development: the data and the key are in the same volume, and the password is in `.env`.
 
 ### Where everything is stored
 
@@ -484,13 +514,62 @@ The result is text, and there are no parameters yet. **Do not paste data typed b
 
 ## Using it from other languages
 
-Each language has its own connector, in a separate repository. They connect to the server over the network.
+Each language has its own connector, in a separate repository with its instructions and examples (in Spanish).
 
 | Language | Repository |
 |---|---|
-| Node.js | `gerasql-node` |
+| Node.js and TypeScript | [`gerasql-node`](https://github.com/OmarAguilar22/gerasql-node) |
+| Python | [`gerasql-python`](https://github.com/OmarAguilar22/gerasql-python) |
+| Java | [`gerasql-java`](https://github.com/OmarAguilar22/gerasql-java) |
+| PHP | [`gerasql-php`](https://github.com/OmarAguilar22/gerasql-php) |
+| Go | [`gerasql-go`](https://github.com/OmarAguilar22/gerasql-go) |
+| Rust | [`gerasql-rust`](https://github.com/OmarAguilar22/gerasql-rust) |
+| Ruby | [`gerasql-ruby`](https://github.com/OmarAguilar22/gerasql-ruby) |
+| C | [`gerasql-c`](https://github.com/OmarAguilar22/gerasql-c) |
+| C++ | [`gerasql-cpp`](https://github.com/OmarAguilar22/gerasql-cpp) |
 
-To write another one, the protocol is in [How it works inside](docs/how-it-works.md#the-protocol). `ConectorCheck` starts a server and runs a connector's tests against it:
+### How they work
+
+A connector is a library you add to your application. It does not open the database file: it talks over the network to the server, the only one that opens it.
+
+```
+Your application ──> connector ──> encrypted network ──> GeraSQL server ──> gerasql.db
+```
+
+1. It **connects** with TLS 1.3 and checks the server's **fingerprint**. If it doesn't match, it sends nothing.
+2. It **encrypts** everything it sends a second time with the **network key**.
+3. It **logs in** as a database user, who can only do what their permissions allow.
+4. It **sends the SQL** and turns the response into values of the language: a list of rows for a `SELECT` and a message for everything else.
+
+The server has to [listen on the network](#connecting-from-another-computer). Every connector asks for the same data:
+
+| Data | Where it comes from |
+|---|---|
+| IP and port | The ones you gave when starting the server |
+| Fingerprint | The server shows it when it starts |
+| Network key | It is in the server's `llave.red` file |
+| User and password | The database ones. Better one with [limited permissions](#users-and-permissions) than the administrator |
+
+For example, in Python:
+
+```python
+import os
+import gerasql
+
+with gerasql.conectar(host='192.168.0.10', port=5454,
+                      huella=os.environ['HUELLA'], clave_de_red=os.environ['CLAVE_DE_RED'],
+                      usuario='ana', password=os.environ['CLAVE']) as db:
+    filas = db.query('SELECT * FROM pedidos WHERE cliente = ?', nombre)
+```
+
+- **Values go separately, with `?`.** The connector escapes them and prevents SQL injection. In Node.js they are written inside the query: ``db.query`... WHERE cliente = ${nombre}` ``.
+- **Types are kept** in almost all of them: an `INT` arrives as a number and `NULL` as the language's null. `DECIMAL` and dates arrive as text, so no digits are lost. In C and C++ everything arrives as text, except `NULL` and the bytes of a `BLOB`.
+- **Each connection handles one query at a time.**
+- They are not JDBC or ODBC drivers: they don't work with programs that require them, such as DBeaver.
+
+### Writing another connector
+
+The protocol is in [How it works inside](docs/how-it-works.md#the-protocol). `ConectorCheck` starts a server and runs a connector's tests against it:
 
 ```
 java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../gerasql-node/prueba.mjs
