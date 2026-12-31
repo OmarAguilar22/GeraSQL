@@ -13,6 +13,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 // Escribe la base como instrucciones SQL. No incluye usuarios ni permisos: las contraseñas no se pueden recuperar
@@ -40,6 +41,23 @@ public final class Exportacion {
         new Esquemas(catalog, storage).nombres()
                 .forEach(esquema -> trozo.append("CREATE SCHEMA ").append(esquema).append(";\n"));
 
+        // Las de las columnas SERIAL se crean con su tabla: solo falta por dónde iban
+        Map<String, Integer> secuencias = new Secuencias(catalog, storage).todas();
+        StringBuilder reinicios = new StringBuilder();
+
+        for (TableSchema tabla : tablas) {
+            for (Column columna : tabla.getColumnas()) {
+                if (columna.esSerial(tabla.getTableName())) {
+                    String secuencia = Column.secuencia(tabla.getTableName(), columna.getNombre());
+                    reinicios.append("ALTER SEQUENCE ").append(secuencia)
+                            .append(" RESTART WITH ").append(secuencias.remove(secuencia)).append(";\n");
+                }
+            }
+        }
+
+        secuencias.forEach((nombre, siguiente) -> trozo.append("CREATE SEQUENCE ").append(nombre)
+                .append(" START WITH ").append(siguiente).append(";\n"));
+
         for (TableSchema tabla : tablas) {
 
             trozo.append(crearTabla(tabla));
@@ -58,6 +76,8 @@ public final class Exportacion {
                 }
             }
         }
+
+        trozo.append(reinicios);
 
         // Cuando ya están todas las filas: una tabla puede apuntar a otra que va después
         for (TableSchema tabla : tablas) {
@@ -87,7 +107,8 @@ public final class Exportacion {
 
         for (int k = 0; k < tabla.getColumnas().size(); k++) {
             Column columna = tabla.getColumnas().get(k);
-            partes.add(columna.getNombre() + " " + columna.getDeclaracion()
+            partes.add(columna.getNombre() + " " + (columna.esSerial(tabla.getTableName()) ? "SERIAL"
+                    : columna.getDeclaracion() + (columna.getDefecto() == null ? "" : " DEFAULT " + columna.getDefecto()))
                     + (tabla.getNoNulas().contains(k) ? " NOT NULL" : ""));
         }
 

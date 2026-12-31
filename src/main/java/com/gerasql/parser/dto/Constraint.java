@@ -11,4 +11,8 @@ public sealed interface Constraint {
     record ForeignKey(List<String> columnas, String tabla, List<String> referencias, boolean cascada)
             implements Constraint {
     }
+
+    // SET NOT NULL, o DROP NOT NULL si activar es false
+    record NoNula(String columna, boolean activar) implements Constraint {
+    }
 }
