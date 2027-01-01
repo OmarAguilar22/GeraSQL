@@ -20,6 +20,7 @@ public class TableSchema {
     private final Set<Integer> noNulas = new TreeSet<>();
     private final List<Index> indices = new ArrayList<>();
     private final List<ForeignKey> foraneas = new ArrayList<>();
+    private final List<Check> checks = new ArrayList<>();
 
     // Extremos de la lista enlazada de páginas
     private int firstPageId = -1;
@@ -100,6 +101,10 @@ public class TableSchema {
 
     public List<ForeignKey> getForaneas() {
         return foraneas;
+    }
+
+    public List<Check> getChecks() {
+        return checks;
     }
 
     public int getFirstPageId() {

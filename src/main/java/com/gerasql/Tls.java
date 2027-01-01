@@ -128,6 +128,9 @@ class Tls {
     // Cierra la conexión de red directamente: cerrar la de TLS puede bloquearse si el otro lado no lee
     static Canal aceptar(SSLSocketFactory fabrica, Socket socket, String clave) throws IOException {
 
+        // Sin esto, una respuesta en varios trozos espera unos 40 ms a que el cliente confirme el primero
+        socket.setTcpNoDelay(true);
+
         SSLSocket seguro = (SSLSocket) fabrica.createSocket(socket, null, true);
         seguro.setEnabledProtocols(PROTOCOLOS);
 

@@ -101,6 +101,8 @@ docker compose exec gerasql gerasql
 ```
 
 - `GERASQL_USUARIO` y `GERASQL_PUERTO`, también en `.env`, cambian el usuario y el puerto. El usuario y la contraseña solo se usan la primera vez, al crear la base.
+- **Archivos de inicio:** los `.sql` de una carpeta montada en `/inicio.d` se ejecutan, por orden de nombre, al crear la base. Si uno falla, el contenedor no arranca: corrígelo y bórrala con `docker compose down -v`.
+- **Para otros contenedores,** el servidor escribe `HUELLA` y `CLAVE_DE_RED` en `/conexion/red.env`. Monta un volumen en `/conexion` y compártelo con ellos, solo para leer. Quien lo lea aún necesita un usuario y su contraseña.
 - `docker compose up -d --build` actualiza el servidor después de cambiar el código.
 - `docker compose down` conserva los datos. **`docker compose down -v` los borra**, junto con la llave.
 - Es para desarrollo: los datos y la llave quedan en el mismo volumen, y la contraseña, en `.env`.
@@ -123,6 +125,8 @@ gerasql -U ana -c "SELECT * FROM pedidos"            # ejecuta una consulta y te
 | `-c` | Una instrucción, también `EXPORT DATABASE` | Abre la consola |
 
 Sin instalar, las mismas opciones van detrás de `java -jar gerasql-1.0-SNAPSHOT.jar`.
+
+**Un archivo `.sql`** se ejecuta con `gerasql -U ana < archivo.sql`. Cada instrucción va en una línea, y un programa termina con una línea `/`. Si alguna falla, sigue con las demás y sale con código 1.
 
 **En un script**, guarda la contraseña en la variable `GERASQL_CLIENTE_PASSWORD` e indica `-U`. El resultado va a la salida normal y los errores a la de errores, con código de salida 1:
 
@@ -196,14 +200,14 @@ Una comilla dentro de un texto se escribe doble.
 | `VARCHAR(n)` | | Texto de hasta `n` caracteres. Si es más largo, da error |
 | `BOOLEAN` | `BOOL` | `TRUE` o `FALSE` |
 | `DATE` | | `'2024-05-10'` |
-| `TIMESTAMP` | | Fecha y hora sin zona |
+| `TIMESTAMP` | | Fecha y hora sin zona. `CURRENT_TIMESTAMP` se guarda con la hora de la sesión |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Momento exacto, se muestra en la zona de la sesión |
 | `SERIAL`, `BIGSERIAL` | | `INT` o `BIGINT` que [aumenta solo](#identificadores-automáticos-y-valores-por-defecto) |
 | `UUID` | | `GEN_RANDOM_UUID()` crea uno |
 | `JSON` | `JSONB` | Se comprueba al guardarlo |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
 
-Un valor puede ocupar hasta 16 MB. `CAST(valor AS TIPO)` convierte entre tipos.
+Un valor puede ocupar hasta 16 MB. `CAST(valor AS TIPO)` convierte entre tipos. Un texto como `'89.50'` se puede guardar en un `DECIMAL` sin `CAST`: así lo entregan los conectores.
 
 ### Tablas, claves e índices
 
@@ -218,6 +222,18 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 A una tabla que ya existe se le añaden claves con `ALTER TABLE t ADD PRIMARY KEY (columna)` y `ALTER TABLE t ADD FOREIGN KEY (columna) REFERENCES otra (columna)`.
+
+`CHECK` rechaza las filas que no cumplen una condición:
+
+```sql
+CREATE TABLE articulos (nombre TEXT, precio DECIMAL(10,2) CHECK (precio >= 0), hay INT);
+ALTER TABLE articulos ADD CONSTRAINT tope CHECK (hay BETWEEN 0 AND 100);
+ALTER TABLE articulos DROP CONSTRAINT tope;
+```
+
+- Admite columnas de la misma tabla, valores y funciones del sistema. Si el resultado es `NULL`, la fila se acepta.
+- Sin nombre se llama `CHECK_1`, `CHECK_2`... `SHOW CHECKS` los muestra.
+- Para cambiar el nombre de una columna que usa un `CHECK`, o borrarla, quita antes el `CHECK`.
 
 También se le añaden y quitan columnas:
 
@@ -310,7 +326,7 @@ DELETE FROM pedidos WHERE id = 10 RETURNING *;
 
 ### Ver las tablas
 
-`SHOW COLUMNS` muestra las columnas de todas las tablas que puedes leer: tipo, si admiten `NULL`, valor por defecto y posición en la clave primaria. `SHOW INDEXES` y `SHOW FOREIGN KEYS` muestran los índices y las claves foráneas de esas tablas, y `SHOW SEQUENCES`, las secuencias que puedes usar.
+`SHOW COLUMNS` muestra las columnas de todas las tablas que puedes leer: tipo, si admiten `NULL`, valor por defecto y posición en la clave primaria. `SHOW INDEXES` y `SHOW FOREIGN KEYS` muestran los índices y las claves foráneas de esas tablas; `SHOW CHECKS`, sus condiciones, y `SHOW SEQUENCES`, las secuencias que puedes usar.
 
 ### Esquemas
 
@@ -522,6 +538,7 @@ El horario es como en cron: minuto, hora, día, mes y día de la semana. Solo se
 CREATE USER ana PASSWORD 'una-clave-larga';
 GRANT SELECT, INSERT ON pedidos TO ana;
 GRANT CREATE TABLE, CREATE PROCEDURE TO ana;
+GRANT EXECUTE ON cobrar TO ana;
 REVOKE INSERT ON pedidos FROM ana;
 ALTER USER ana PASSWORD 'otra-clave-larga';                            -- un administrador
 ALTER USER ana PASSWORD 'otra-clave-larga' REPLACE 'una-clave-larga';  -- la propia ana
@@ -529,6 +546,8 @@ DROP USER ana;
 ```
 
 `CREATE USER ... PASSWORD '...' ADMIN` crea un administrador. Los demás solo pueden entrar a través del servidor, no abriendo el archivo. Los permisos de creación son `TABLE`, `PROCEDURE`, `TRIGGER` y `JOB`.
+
+Un programa necesita los permisos de quien lo llama y los de su dueño. **Con `GRANT EXECUTE` bastan los del dueño:** `ana` puede llamar a `cobrar` aunque no pueda tocar las tablas que usa. Sirve para funciones, procedimientos y paquetes enteros. Dalo solo a programas que comprueben lo que reciben.
 
 ## Cifrado
 
