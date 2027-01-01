@@ -70,8 +70,9 @@ public class Registro implements AutoCloseable {
     private static final Pattern PASSWORD = Pattern.compile("(?is)\\bPASSWORD\\b.*");
     private static final Pattern CIFRADO = Pattern.compile("(?i)\\b(EN|DE)CRYPT\\b");
 
-    // Una comilla doble cuenta como dos textos seguidos: también quedan ocultos
-    private static final Pattern TEXTO = Pattern.compile("'[^']*+'?");
+    // Una comilla suelta en un comentario no empieza un texto. Una comilla doble cuenta como dos textos seguidos: también quedan ocultos
+    private static final Pattern TEXTO = Pattern.compile(
+            "(?s)/\\*.*?\\*/|(?<![\\p{L}\\p{Nd}_])[Ee]'(?:[^'\\\\]|\\\\.)*+'?|'[^']*+'?");
 
     private final Path base;
     private final RandomAccessFile[] archivos = new RandomAccessFile[2];
@@ -116,6 +117,24 @@ public class Registro implements AutoCloseable {
 
         } catch (IOException e) {
             throw new UncheckedIOException("No se pudo abrir el registro de consultas: " + e.getMessage(), e);
+        }
+    }
+
+    // Al empezar a copiar otra base: lo anotado estaba cifrado con llaves que ya no estarán
+    public synchronized void vaciar() {
+        try {
+
+            long ultima = Math.max(secuencias[0], secuencias[1]);
+
+            if (archivos[1] != null) {
+                empezar(1, ultima + 1);
+            }
+
+            empezar(0, ultima + 2);
+            llaves.clear();
+
+        } catch (IOException e) {
+            throw new UncheckedIOException("No se pudo vaciar el registro de consultas: " + e.getMessage(), e);
         }
     }
 

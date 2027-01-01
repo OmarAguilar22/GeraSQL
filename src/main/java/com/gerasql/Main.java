@@ -104,7 +104,7 @@ public class Main {
     private static final Pattern DIRECCION = Pattern.compile("\\[?([^/\\\\]+?)]?:(\\d{1,5})");
 
     // null si no es IP:PUERTO
-    private static InetSocketAddress direccion(String texto) {
+    static InetSocketAddress direccion(String texto) {
         Matcher partes = DIRECCION.matcher(texto);
         return partes.matches() ? new InetSocketAddress(partes.group(1), Integer.parseInt(partes.group(2))) : null;
     }
@@ -351,7 +351,16 @@ public class Main {
         Servidor servidor = new Servidor(executor, socket, Duration.ofMinutes(1), Duration.ofSeconds(30));
 
         Runtime.getRuntime().addShutdownHook(new Thread(servidor::close));
-        iniciarJobs(executor);
+
+        Path replica = Path.of(llave + ".replica");
+
+        if (Files.exists(replica)) {
+            Replica.seguir(executor, base, replica);
+        } else {
+            Replica.dejar(base);
+            iniciarJobs(executor);
+        }
+
         System.out.println("GeraSQL escucha en " + socket);
 
         if (red != null) {
@@ -373,6 +382,19 @@ public class Main {
             servidor.escucharRed(direccion(red), certificado(llave), Files.readString(claveDeRed));
             System.out.println("También en " + red + ", con la huella " + Tls.huella(certificado(llave)));
             System.out.println("Los otros equipos necesitan la clave de red que está en " + claveDeRed);
+        }
+
+        // Con usuario y contraseña, pero sin la clave de red: por eso hay que pedirlo
+        String postgres = System.getenv("GERASQL_POSTGRES");
+
+        if (postgres != null && !postgres.isBlank()) {
+
+            if (direccion(postgres) == null) {
+                throw new IllegalArgumentException("GERASQL_POSTGRES debe ser IP:PUERTO y se recibió " + postgres);
+            }
+
+            servidor.escucharPostgres(direccion(postgres), certificado(llave));
+            System.out.println("También en " + postgres + ", para programas de PostgreSQL con TLS");
         }
 
         servidor.atender();
