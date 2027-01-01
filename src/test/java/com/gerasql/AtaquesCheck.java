@@ -1,6 +1,7 @@
 package com.gerasql;
 
 import java.io.IOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -12,6 +13,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 // Lo que intentaría un usuario sin permisos, o alguien que solo alcanza el puerto. Ejecutar main
@@ -35,6 +37,8 @@ public class AtaquesCheck {
             Main.iniciarJobs(jobs);
             copia(carpeta);
             sinPermiso(carpeta.resolve("permiso.db"));
+            password(carpeta.resolve("password.db"));
+            transaccionLarga(carpeta.resolve("larga.db"));
             conexiones(carpeta);
 
             Process hijo = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -134,6 +138,87 @@ public class AtaquesCheck {
         }
     }
 
+    // Con una sesión ajena abierta no se puede cambiar su contraseña
+    private static void password(Path db) {
+        try (Executor admin = abrir(db)) {
+
+            Conexion ana = admin.abrirSesion("ana", ANA.toCharArray());
+            String nueva = "ALTER USER ana PASSWORD 'otra-clave-de-ana'";
+
+            falla("sin la actual", () -> ana.execute(nueva));
+            falla("con otra", () -> ana.execute(nueva + " REPLACE 'no-es-la-actual'"));
+            falla("REPLACE para otro usuario", () -> admin.execute(nueva + " REPLACE '" + ADMIN + "'"));
+            comprobar(admin.abrirSesion("ana", ANA.toCharArray()) != null, "la contraseña no debía cambiar");
+
+            ana.execute(nueva + " REPLACE '" + ANA + "'");
+            ana.execute("SELECT 1");
+            comprobar(admin.abrirSesion("ana", "otra-clave-de-ana".toCharArray()) != null, "debía cambiar");
+
+            admin.execute("ALTER USER ana PASSWORD '" + ANA + "'");
+            comprobar(admin.abrirSesion("ana", ANA.toCharArray()) != null, "el administrador no necesita la actual");
+        }
+    }
+
+    // Quien tiene permiso de escritura no puede detener a los demás para siempre
+    private static void transaccionLarga(Path db) throws Exception {
+        try (Executor admin = abrir(db)) {
+
+            admin.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+            admin.execute("INSERT INTO t VALUES (1, 0)");
+            admin.execute("GRANT SELECT, UPDATE ON t TO ana");
+            admin.execute("GRANT CREATE TABLE TO ana");
+
+            String cambio = "UPDATE t SET n = n + 1 WHERE id = 1";
+
+            // Aún no lleva demasiado: la otra espera
+            Conexion ana = admin.abrirSesion("ana", ANA.toCharArray());
+            ana.execute("BEGIN");
+            ana.execute(cambio);
+            FutureTask<Void> otra = esperando(admin, cambio);
+            Thread.sleep(300);
+            ana.execute("SELECT * FROM t");
+            ana.execute("COMMIT");
+            otra.get();
+
+            admin.setMaximoTransaccion(Duration.ZERO);
+
+            // Por una fila, o por todo al crear una tabla
+            for (String sql : List.of(cambio, "CREATE TABLE x (i INT)")) {
+
+                ana.execute("BEGIN");
+                ana.execute(sql);
+                ana.execute("SELECT * FROM t");
+
+                otra = esperando(admin, cambio);
+                long limite = System.nanoTime() + 5_000_000_000L;
+
+                while (ana.isEnTransaccion() && System.nanoTime() < limite) {
+                    try {
+                        ana.execute("SELECT * FROM t");
+                        Thread.sleep(20);
+                    } catch (IllegalStateException e) {
+                        comprobar(e.getMessage().contains("duraba demasiado"), e.getMessage());
+                    }
+                }
+
+                comprobar(!ana.isEnTransaccion(), "la transacción debía revertirse");
+                otra.get();
+            }
+
+            comprobar(admin.execute("SELECT n FROM t").endsWith("4\t"), "solo cuentan los cambios confirmados");
+            admin.execute("CREATE TABLE x (i INT)");
+        }
+    }
+
+    private static FutureTask<Void> esperando(Conexion conexion, String sql) {
+        FutureTask<Void> tarea = new FutureTask<>(() -> {
+            conexion.execute(sql);
+            return null;
+        });
+        new Thread(tarea).start();
+        return tarea;
+    }
+
     // Sin la clave de red no se puede dejar fuera a los demás
     private static void conexiones(Path carpeta) throws Exception {
 
@@ -191,11 +276,29 @@ public class AtaquesCheck {
 
             comprobar(antes.iniciarSesion("admin", ADMIN), "admin por red");
 
+            // Desde muchas IP se cierran las más antiguas, no las nuevas. macOS solo deja usar 127.0.0.1
+            try {
+                for (int i = 0; i < 225; i++) {
+                    abiertas.add(new Socket(equipo, red.getPort(), InetAddress.getByName("127.0.0." + (2 + i / 45)), 0));
+                }
+            } catch (BindException e) {
+                System.out.println("Sin probar varias IP: " + e.getMessage());
+            }
+
+            try (Cliente nuevo = new Cliente(red, Tls.huella(certificado), clave)) {
+                comprobar(nuevo.iniciarSesion("admin", ADMIN), "admin por red con muchas conexiones sin sesión");
+            }
+
+            for (AutoCloseable abierta : abiertas) {
+                abierta.close();
+            }
+            abiertas.clear();
+
             for (int i = 0; i < 60; i++) {
                 abiertas.add(new Socket(equipo, red.getPort()));
             }
 
-            // De las 60 se cierran las que pasan del límite de su IP
+            // De las 60 se cierran las que pasan de las fichas de su IP
             Socket ultima = (Socket) abiertas.get(59);
             ultima.setSoTimeout(5000);
             comprobar(ultima.getInputStream().read() == -1, "debía rechazar la conexión 60");
@@ -229,19 +332,22 @@ public class AtaquesCheck {
         }
     }
 
-    // Reintenta: el servidor tarda un momento en saber que otra conexión se cerró
+    // Reintenta: el servidor tarda un momento en saber que otra conexión se cerró, y en recuperar una ficha
     private static Cliente entrar(InetSocketAddress red, Path certificado, String clave) throws Exception {
 
         for (int intento = 0; ; intento++) {
 
-            Cliente cliente = new Cliente(red, Tls.huella(certificado), clave);
+            Cliente cliente = null;
 
             try {
+                cliente = new Cliente(red, Tls.huella(certificado), clave);
                 comprobar(cliente.iniciarSesion("admin", ADMIN), "admin por red");
                 return cliente;
-            } catch (RuntimeException e) {
-                cliente.close();
-                if (intento == 5) {
+            } catch (RuntimeException | IOException e) {
+                if (cliente != null) {
+                    cliente.close();
+                }
+                if (intento == 15) {
                     throw e;
                 }
                 Thread.sleep(200);

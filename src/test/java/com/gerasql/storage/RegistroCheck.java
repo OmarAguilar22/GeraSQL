@@ -156,8 +156,8 @@ public class RegistroCheck {
                 Conexion admin = executor.abrirSesion("admin", ADMIN);
 
                 if (vez == 0) {
-                    admin.execute("ALTER USER admin PASSWORD 'secreto-admin'");
-                    falla(IllegalArgumentException.class, () -> admin.execute("ALTER USER admin PASSWORD 'corta'"));
+                    admin.execute("ALTER USER admin PASSWORD 'secreto-admin' REPLACE 'secreto-admin'");
+                    falla(IllegalArgumentException.class, () -> admin.execute("ALTER USER admin PASSWORD 'corta' REPLACE 'secreto-admin'"));
                     admin.execute("SELECT 3");
                 }
 

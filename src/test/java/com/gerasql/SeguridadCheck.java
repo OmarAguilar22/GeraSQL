@@ -113,7 +113,7 @@ public class SeguridadCheck {
         falla(SecurityException.class, "GRANT ALL ON u TO ana");
         falla(SecurityException.class, "ALTER USER admin PASSWORD 'robado-12345'");
         falla(SecurityException.class, "DROP USER admin");
-        sql("ALTER USER ana PASSWORD 'secreto-nuevo'");
+        sql("ALTER USER ana PASSWORD 'secreto-nuevo' REPLACE 'secreto-de-ana'");
 
         comprobar(!puedeEntrar("ana", "secreto-de-ana"), "la contraseña anterior ya no sirve");
         comprobar(!puedeEntrar("nadie", "secreto-de-ana"), "usuario inexistente");

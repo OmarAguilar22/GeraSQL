@@ -6,6 +6,7 @@ import javax.net.ssl.SSLSocketFactory;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -17,8 +18,13 @@ import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -32,8 +38,12 @@ public class Servidor implements AutoCloseable {
 
     private static final int MAX_CONEXIONES = 50;
 
-    // Conexiones que aún no iniciaron sesión. De un mismo origen, como mucho MAX_CONEXIONES
+    // Conexiones que aún no iniciaron sesión. Si llegan más, se cierra la que lleva más tiempo
     private static final int MAX_ENTRANDO = 200;
+
+    // Cada origen tiene fichas: conectarse gasta una, iniciar sesión la devuelve y cada FICHA se recupera otra
+    private static final int MAX_FICHAS = 50;
+    private static final long FICHA = Duration.ofSeconds(1).toNanos();
 
     private static final int MAX_INTENTOS = 3;
 
@@ -52,9 +62,9 @@ public class Servidor implements AutoCloseable {
     // null si no se atiende por red
     private ServerSocket red;
 
-    private record Cupo(Semaphore entrando, Semaphore sesiones) {
+    private record Cupo(Set<Canal> entrando, Semaphore sesiones) {
         Cupo() {
-            this(new Semaphore(MAX_ENTRANDO), new Semaphore(MAX_CONEXIONES));
+            this(Collections.synchronizedSet(new LinkedHashSet<>()), new Semaphore(MAX_CONEXIONES));
         }
     }
 
@@ -62,7 +72,8 @@ public class Servidor implements AutoCloseable {
     private final Cupo cupoLocal = new Cupo();
     private final Cupo cupoRed = new Cupo();
 
-    private final Map<String, Integer> entrando = new ConcurrentHashMap<>();
+    // Cuándo volverá a tener todas sus fichas cada origen
+    private final Map<String, Long> fichas = new ConcurrentHashMap<>();
     private final Map<String, Fallos> fallos = new ConcurrentHashMap<>();
     private final ScheduledExecutorService reloj = Executors.newSingleThreadScheduledExecutor(tarea -> {
         Thread hilo = new Thread(tarea, "reloj");
@@ -105,7 +116,7 @@ public class Servidor implements AutoCloseable {
                     try {
                         // Detecta equipos que se apagaron sin avisar
                         socket.setKeepAlive(true);
-                        aceptar(Tls.aceptar(tls, socket, clave), socket.getInetAddress().getHostAddress(), cupoRed);
+                        aceptar(Tls.aceptar(tls, socket, clave), origenRed(socket.getInetAddress()), cupoRed);
                     } catch (IOException | RuntimeException | Error e) {
                         descartar(socket, e);
                     }
@@ -163,17 +174,56 @@ public class Servidor implements AutoCloseable {
         }
     }
 
+    // En IPv6, quien tiene una dirección suele tener las 2^64 de su red
+    private static String origenRed(InetAddress direccion) throws IOException {
+
+        byte[] bytes = direccion.getAddress();
+
+        return bytes.length == 4 || direccion.isLinkLocalAddress() ? direccion.getHostAddress()
+                : InetAddress.getByAddress(Arrays.copyOf(Arrays.copyOf(bytes, 8), 16)).getHostAddress() + "/64";
+    }
+
+    private boolean gastarFicha(String origen) {
+
+        long ahora = System.nanoTime();
+
+        // Quien ya las tiene todas no hace falta recordarlo
+        if (fichas.size() > 10_000) {
+            fichas.values().removeIf(lleno -> lleno - ahora <= 0);
+        }
+
+        long lleno = fichas.merge(origen, ahora + FICHA, (antes, nuevo) -> Math.max(antes, ahora) + FICHA);
+
+        if (lleno - ahora <= MAX_FICHAS * FICHA) {
+            return true;
+        }
+
+        devolverFicha(origen);
+        return false;
+    }
+
+    private void devolverFicha(String origen) {
+        fichas.computeIfPresent(origen, (o, lleno) -> lleno - FICHA);
+    }
+
     private void aceptar(Canal canal, String origen, Cupo cupo) throws IOException {
 
-        if (!cupo.entrando().tryAcquire()) {
+        if (!gastarFicha(origen)) {
             canal.close();
             return;
         }
 
-        if (entrando.merge(origen, 1, Integer::sum) > MAX_CONEXIONES) {
-            dejarDeEntrar(origen, cupo);
-            canal.close();
-            return;
+        Canal antigua = null;
+
+        synchronized (cupo.entrando()) {
+
+            if (cupo.entrando().size() >= MAX_ENTRANDO) {
+                Iterator<Canal> primera = cupo.entrando().iterator();
+                antigua = primera.next();
+                primera.remove();
+            }
+
+            cupo.entrando().add(canal);
         }
 
         Thread hilo = new Thread(() -> {
@@ -184,12 +234,14 @@ public class Servidor implements AutoCloseable {
                 try {
                     entrada = entrar(canal, origen);
                 } finally {
-                    dejarDeEntrar(origen, cupo);
+                    cupo.entrando().remove(canal);
                 }
 
                 if (entrada == null) {
                     return;
                 }
+
+                devolverFicha(origen);
 
                 if (!cupo.sesiones().tryAcquire()) {
                     canal.responder(new Canal.Respuesta(false, false,
@@ -214,14 +266,13 @@ public class Servidor implements AutoCloseable {
             hilo.start();
         } catch (Error e) {
             // El sistema no da más hilos
-            dejarDeEntrar(origen, cupo);
+            cupo.entrando().remove(canal);
             throw e;
         }
-    }
 
-    private void dejarDeEntrar(String origen, Cupo cupo) {
-        entrando.computeIfPresent(origen, (o, cantidad) -> cantidad == 1 ? null : cantidad - 1);
-        cupo.entrando().release();
+        if (antigua != null) {
+            antigua.close();
+        }
     }
 
     private record Entrada(Executor.Sesion sesion, boolean json) {

@@ -178,7 +178,7 @@ public class WalCheck {
         byte[] antes = Files.readAllBytes(db);
 
         try (Executor executor = abrir()) {
-            sql(executor, "ALTER USER admin PASSWORD 'secreto-cambiado'");
+            sql(executor, "ALTER USER admin PASSWORD 'secreto-cambiado' REPLACE '" + new String(PASSWORD) + "'");
         }
 
         byte[] despues = Files.readAllBytes(db);
