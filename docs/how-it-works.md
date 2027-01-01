@@ -341,7 +341,7 @@ Count the rows again: none are missing.
 
 The tests in `src/test` also teach: they show what must happen in each case, and what must fail.
 
-**Ideas for your first change**, from easier to harder: a `REPLACE` function, a `ROUND` function, `EXCEPT` and `ALTER TABLE ... RENAME COLUMN`.
+**Ideas for your first change**, from easier to harder: a `REPLACE` function, a `ROUND` function, `EXCEPT` and `ALTER TABLE ... RENAME TO`.
 
 ## 13. Glossary
 

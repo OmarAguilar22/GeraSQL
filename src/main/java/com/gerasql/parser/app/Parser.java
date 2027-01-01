@@ -536,16 +536,40 @@ public class Parser {
             avanzarSiPalabra("COLUMN");
 
             String columna = identificador();
+
+            if (avanzarSiPalabra("TYPE")) {
+                return new AlterTable(tableName, new Constraint.Tipo(columna, parseTipo()));
+            }
+
             boolean activar = avanzarSiPalabra("SET");
 
             if (!activar) {
                 expectPalabra("DROP");
             }
 
+            if (activar && avanzarSiPalabra("DATA")) {
+                expectPalabra("TYPE");
+                return new AlterTable(tableName, new Constraint.Tipo(columna, parseTipo()));
+            }
+
+            if (avanzarSiPalabra("DEFAULT")) {
+                return new AlterTable(tableName, new Constraint.Defecto(columna, activar ? parseDefecto() : null));
+            }
+
             expect("NOT");
             expect("NULL");
 
             return new AlterTable(tableName, new Constraint.NoNula(columna, activar));
+        }
+
+        if (avanzarSiPalabra("RENAME")) {
+
+            avanzarSiPalabra("COLUMN");
+
+            String columna = identificador();
+            expectPalabra("TO");
+
+            return new AlterTable(tableName, new Constraint.Nombre(columna, identificador()));
         }
 
         if (avanzarSiPalabra("DROP")) {
@@ -639,6 +663,16 @@ public class Parser {
         expectPalabra("ON");
 
         String tableName = nombreTabla();
+
+        // (datos ->> 'email') y no (a, b)
+        if (!Set.of("COMMA", "RPAREN").contains(tokens.get(posicion + 2).getTipo())) {
+
+            expect("LPAREN");
+            Expression ruta = parseSuma();
+            expect("RPAREN");
+
+            return new AlterTable(tableName, new Constraint.Index(nombre, unico, false, List.of(), ruta));
+        }
 
         return new AlterTable(tableName, new Constraint.Index(nombre, unico, false, parseColumnas()));
     }

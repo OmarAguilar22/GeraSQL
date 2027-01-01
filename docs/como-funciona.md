@@ -341,7 +341,7 @@ Cuenta otra vez las filas: no falta ninguna.
 
 Las pruebas de `src/test` también enseñan: muestran qué debe pasar en cada caso, y qué debe fallar.
 
-**Ideas para tu primer cambio**, de menos a más difícil: una función `REPLACE`, una función `ROUND`, `EXCEPT` y `ALTER TABLE ... RENAME COLUMN`.
+**Ideas para tu primer cambio**, de menos a más difícil: una función `REPLACE`, una función `ROUND`, `EXCEPT` y `ALTER TABLE ... RENAME TO`.
 
 ## 13. Glosario
 

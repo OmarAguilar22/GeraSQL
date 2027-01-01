@@ -235,6 +235,20 @@ ALTER TABLE clientes DROP COLUMN nota;
 - `DROP COLUMN` rewrites the table and also removes the indexes and foreign keys of that column. It fails if another table points to it. It does not check views, functions or triggers: the ones that use it will fail when they run.
 - A foreign key can join `INT` with `BIGINT`.
 
+And you can change the existing ones:
+
+```sql
+ALTER TABLE clientes ALTER COLUMN id TYPE BIGINT;
+ALTER TABLE clientes ALTER COLUMN puntos SET DEFAULT 10;
+ALTER TABLE clientes ALTER COLUMN puntos DROP DEFAULT;
+ALTER TABLE clientes RENAME COLUMN puntos TO saldo;
+```
+
+- `TYPE` converts each value as `CAST` would. If one cannot be converted or does not fit, the table stays as it was.
+- When you change a `SERIAL` to `BIGINT`, it becomes a `BIGSERIAL`. The columns that point to it can stay as `INT`, but change them too if you will go over 2,147,483,647.
+- `RENAME` does not change views, functions or triggers. When you rename a `SERIAL` column, its sequence is renamed too.
+- `DROP DEFAULT` on a `SERIAL` column deletes its sequence: it becomes a normal integer.
+
 ### Automatic identifiers and default values
 
 ```sql
@@ -263,7 +277,7 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 - A `SERIAL` column uses the sequence `TABLE_COLUMN_SEQ`, which is dropped with the table or the column. If you insert the numbers yourself, adjust it afterwards with `ALTER SEQUENCE ... RESTART WITH`.
 - To know the number before inserting, ask for it with `SELECT NEXTVAL('productos_id_seq')` and insert it yourself.
 - Only the owner of a sequence or an administrator can use `NEXTVAL`. Inserting into the table does not need that permission.
-- `SERIAL` and `DEFAULT` are set when you create the table or add the column. They cannot be set on a column that already exists.
+- `SERIAL` is set when you create the table or add the column, not on an existing one. `DEFAULT` can be [changed later](#tables-keys-and-indexes).
 - Sequences are 64-bit, and `NEXTVAL` returns a `BIGINT`. A `SERIAL` column runs out at 2,147,483,647: if you expect more rows, use `BIGSERIAL`.
 
 ### Inserting and updating with a query
@@ -355,6 +369,16 @@ SELECT datos ->> 'envio', datos -> 'articulos' ->> 0 FROM pedidos WHERE id = 10;
 ```
 
 `->` returns JSON and `->>` returns text. List positions start at 0.
+
+To search quickly by a field, create an index on it:
+
+```sql
+CREATE INDEX por_email ON pedidos (datos ->> 'email');
+CREATE INDEX por_edad ON pedidos (CAST(datos ->> 'edad' AS INT));
+SELECT id FROM pedidos WHERE datos ->> 'email' = 'ana@example.com';
+```
+
+The query must use the same expression as the index, with the same `CAST` if it has one. It can also be `UNIQUE`. Rows without the field count as `NULL`.
 
 ### Built-in functions
 
@@ -660,11 +684,10 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 - A power cut can lose the last entries of the query log, but not your data.
 - Only one transaction writes at a time; the others wait.
-- A transaction must fit in memory. So must the table, when you add a column with `DEFAULT` or remove one.
+- A transaction must fit in memory. So must the table, when you add a column with `DEFAULT`, remove one or change its type.
 - If the program was not closed properly, opening reads the whole file to verify it. If it was, each page is verified when it is read.
 - `LIKE 'abc%'` uses the index of the column, like MariaDB. If the pattern starts with `%` or `_`, or comes from a column or variable, it scans the whole table.
-- JSON columns cannot be indexed.
-- The type and the name of a column cannot be changed.
+- An index on JSON covers a single field, and cannot be combined with other columns.
 - A column can be called `case` or `distinct`. If a minus sign, a parenthesis or another name follows, write its table in front: `tabla.distinct - 1`.
 
 ## Development

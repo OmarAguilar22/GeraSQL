@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 public class StorageEngine {
 
@@ -190,7 +192,7 @@ public class StorageEngine {
     }
 
     private static boolean cambia(Index indice, Ubicacion vieja, List<Object> valores) {
-        return !clave(indice.columnas(), vieja.fila().getValores()).equals(clave(indice.columnas(), valores));
+        return !indice.clave(vieja.fila().getValores()).equals(indice.clave(valores));
     }
 
     public void eliminar(TableSchema schema, List<Ubicacion> ubicaciones) {
@@ -451,39 +453,59 @@ public class StorageEngine {
         };
     }
 
-    // Crea el índice con las filas que ya existan, y comprueba que no tengan claves repetidas
     // Reescribe las filas. Los índices que la usaban se pierden
     public void quitarColumna(TableSchema schema, int k) {
 
-        List<Index> quedan = schema.getIndices().stream().filter(i -> !i.columnas().contains(k)).toList();
+        List<Index> quedan = schema.getIndices().stream().filter(i -> !i.columnas().contains(k))
+                .map(i -> new Index(i.nombre(), i.unico(), i.primario(),
+                        i.columnas().stream().map(c -> TableSchema.sinColumna(c, k)).toList(), -1, i.ruta())).toList();
+
+        reescribir(schema, quedan, () -> schema.quitarColumna(k), valores -> valores.remove(k));
+    }
+
+    // convertir da el valor nuevo de cada fila a partir del viejo
+    public void cambiarTipo(TableSchema schema, int k, Column nueva, UnaryOperator<Object> convertir) {
+        reescribir(schema, List.copyOf(schema.getIndices()), () -> schema.cambiarColumna(k, nueva),
+                valores -> valores.set(k, convertir.apply(valores.get(k))));
+    }
+
+    // cambio modifica las columnas, y cambiarFila los valores de cada fila
+    private void reescribir(TableSchema schema, List<Index> indices, Runnable cambio, Consumer<List<Object>> cambiarFila) {
+
         List<Ubicacion> filas = recorrer(schema);
 
         schema.getIndices().forEach(this::eliminarIndice);
         schema.getIndices().clear();
         filas.forEach(fila -> borrar(schema, fila));
-        schema.quitarColumna(k);
+        cambio.run();
 
         for (Ubicacion fila : filas) {
             List<Object> valores = new ArrayList<>(fila.fila().getValores());
-            valores.remove(k);
+            cambiarFila.accept(valores);
+            validar(schema, valores);
+            validarNulos(schema, valores);
             guardar(schema, valores, fila.pageId());
         }
 
-        for (Index indice : quedan) {
-            schema.getIndices().add(crearIndice(schema, indice.nombre(), indice.unico(), indice.primario(),
-                    indice.columnas().stream().map(c -> TableSchema.sinColumna(c, k)).toList()));
+        for (Index i : indices) {
+            schema.getIndices().add(crearIndice(schema, i.nombre(), i.unico(), i.primario(), i.columnas(), i.ruta()));
         }
     }
 
-    public Index crearIndice(TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas) {
+    // Crea el índice con las filas que ya existan, y comprueba que no tengan claves repetidas
+    public Index crearIndice(
+            TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas, Index.Ruta ruta
+    ) {
 
         for (int columna : columnas) {
-            if (schema.getColumnas().get(columna).getTipo().equals("JSON")) {
-                throw new IllegalArgumentException("Una columna JSON no puede tener índice ni clave");
+            if (schema.getColumnas().get(columna).getTipo().equals("JSON") != (ruta != null)) {
+                throw new IllegalArgumentException(ruta == null
+                        ? "Una columna JSON no puede tener índice ni clave, pero un campo suyo sí: (columna ->> 'campo')"
+                        : "El índice " + nombre + " necesita una columna JSON");
             }
         }
 
-        Index indice = new Index(nombre, unico, primario, columnas, arbol.crear());
+        Index indice = new Index(nombre, unico, primario, columnas, arbol.crear(), ruta);
 
         for (Ubicacion ubicacion : filas(schema)) {
             comprobarUnico(schema, indice, ubicacion.fila().getValores());
@@ -528,7 +550,7 @@ public class StorageEngine {
     // La posición al final distingue las filas con la misma clave
     private static byte[] entrada(Index indice, Ubicacion ubicacion) {
 
-        byte[] clave = codificar(indice, clave(indice.columnas(), ubicacion.fila().getValores()), null);
+        byte[] clave = codificar(indice, indice.clave(ubicacion.fila().getValores()), null);
 
         return ByteBuffer.allocate(clave.length + 6).put(clave)
                 .putInt(ubicacion.pageId()).putShort((short) ubicacion.slot()).array();
@@ -549,7 +571,7 @@ public class StorageEngine {
             return;
         }
 
-        List<Object> clave = clave(indice.columnas(), valores);
+        List<Object> clave = indice.clave(valores);
 
         if (clave.contains(null)) {
             return;
