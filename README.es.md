@@ -701,7 +701,7 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 ## Límites
 
 - Un corte de luz puede perder las últimas anotaciones del registro de consultas, pero no los datos.
-- Las transacciones se reparten el trabajo por instrucciones: mientras una instrucción escribe, las de otras conexiones esperan a que acabe.
+- Las transacciones se reparten el trabajo por instrucciones: mientras una instrucción cambia filas, las de otras conexiones esperan a que acabe. Guardar en el disco no cuenta. Tampoco buscar las filas de un `UPDATE` o `DELETE` que recorre la tabla, salvo que su `WHERE` lleve una subconsulta o una función tuya.
 - Una transacción puede ser más grande que la memoria: lo que no cabe va a un archivo temporal cifrado, `gerasql.db-tmp`. Sí deben caber las filas que cambia un solo `UPDATE` o `DELETE`, y la tabla al añadir una columna con `DEFAULT`, quitar una o cambiar su tipo.
 - Si el programa no se cerró bien, al abrir se lee el archivo entero para comprobarlo. Si se cerró bien, cada página se comprueba al leerla.
 - `LIKE 'abc%'` usa el índice de la columna, como en MariaDB. Si el patrón empieza por `%` o `_`, o sale de una columna o variable, recorre toda la tabla.
