@@ -1,5 +1,7 @@
 package com.gerasql;
 
+import jdk.net.ExtendedSocketOptions;
+
 import javax.net.ssl.SSLSocketFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -10,6 +12,7 @@ import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -27,6 +30,10 @@ import java.util.concurrent.TimeUnit;
 public class Servidor implements AutoCloseable {
 
     private static final int MAX_CONEXIONES = 50;
+
+    // Conexiones que aún no iniciaron sesión. De un mismo origen, como mucho MAX_CONEXIONES
+    private static final int MAX_ENTRANDO = 200;
+
     private static final int MAX_INTENTOS = 3;
 
     // Tras varias contraseñas malas seguidas, el usuario espera
@@ -44,7 +51,17 @@ public class Servidor implements AutoCloseable {
     // null si no se atiende por red
     private ServerSocket red;
 
-    private final Semaphore conexiones = new Semaphore(MAX_CONEXIONES);
+    private record Cupo(Semaphore entrando, Semaphore sesiones) {
+        Cupo() {
+            this(new Semaphore(MAX_ENTRANDO), new Semaphore(MAX_CONEXIONES));
+        }
+    }
+
+    // Aparte: quien llene el de la red no impide entrar desde el propio equipo
+    private final Cupo cupoLocal = new Cupo();
+    private final Cupo cupoRed = new Cupo();
+
+    private final Map<String, Integer> entrando = new ConcurrentHashMap<>();
     private final Map<String, Fallos> fallos = new ConcurrentHashMap<>();
     private final ScheduledExecutorService reloj = Executors.newSingleThreadScheduledExecutor(tarea -> {
         Thread hilo = new Thread(tarea, "reloj");
@@ -86,7 +103,7 @@ public class Servidor implements AutoCloseable {
 
                     // Detecta equipos que se apagaron sin avisar
                     socket.setKeepAlive(true);
-                    aceptar(Tls.aceptar(tls, socket, clave), socket.getInetAddress().getHostAddress());
+                    aceptar(Tls.aceptar(tls, socket, clave), socket.getInetAddress().getHostAddress(), cupoRed);
                 }
             } catch (IOException e) {
                 if (!red.isClosed()) {
@@ -106,27 +123,66 @@ public class Servidor implements AutoCloseable {
     public void atender() throws IOException {
         try {
             while (true) {
-                aceptar(new Canal(servidor.accept()), "local");
+                SocketChannel socket = servidor.accept();
+                aceptar(new Canal(socket), origenLocal(socket), cupoLocal);
             }
         } catch (ClosedChannelException e) {
             // Se llamó a close
         }
     }
 
-    private void aceptar(Canal canal, String origen) throws IOException {
+    // Con el usuario del sistema, donde se puede saber: si no, cualquiera del equipo bloquearía al administrador
+    private static String origenLocal(SocketChannel socket) {
+        try {
+            return socket.supportedOptions().contains(ExtendedSocketOptions.SO_PEERCRED)
+                    ? "local " + socket.getOption(ExtendedSocketOptions.SO_PEERCRED).user().getName() : "local";
+        } catch (IOException e) {
+            return "local";
+        }
+    }
 
-        if (!conexiones.tryAcquire()) {
+    private void aceptar(Canal canal, String origen, Cupo cupo) throws IOException {
+
+        if (!cupo.entrando().tryAcquire()) {
+            canal.close();
+            return;
+        }
+
+        if (entrando.merge(origen, 1, Integer::sum) > MAX_CONEXIONES) {
+            dejarDeEntrar(origen, cupo);
             canal.close();
             return;
         }
 
         Thread hilo = new Thread(() -> {
             try (canal) {
-                atender(canal, origen);
+
+                Entrada entrada;
+
+                try {
+                    entrada = entrar(canal, origen);
+                } finally {
+                    dejarDeEntrar(origen, cupo);
+                }
+
+                if (entrada == null) {
+                    return;
+                }
+
+                if (!cupo.sesiones().tryAcquire()) {
+                    canal.responder(new Canal.Respuesta(false, false,
+                            "El servidor ya tiene " + MAX_CONEXIONES + " sesiones abiertas: inténtalo más tarde"));
+                    return;
+                }
+
+                try {
+                    atender(canal, entrada);
+                } finally {
+                    cupo.sesiones().release();
+                }
+
             } catch (IOException e) {
                 // El cliente se fue, o tardó demasiado: su sesión ya se cerró
-            } finally {
-                conexiones.release();
             }
         }, "cliente");
 
@@ -134,7 +190,16 @@ public class Servidor implements AutoCloseable {
         hilo.start();
     }
 
-    private void atender(Canal canal, String origen) throws IOException {
+    private void dejarDeEntrar(String origen, Cupo cupo) {
+        entrando.computeIfPresent(origen, (o, cantidad) -> cantidad == 1 ? null : cantidad - 1);
+        cupo.entrando().release();
+    }
+
+    private record Entrada(Executor.Sesion sesion, boolean json) {
+    }
+
+    // Devuelve null si no inició sesión. Si la inició, falta responderle
+    private Entrada entrar(Canal canal, String origen) throws IOException {
 
         String saludo = recibir(canal, true, Canal.MAX_CREDENCIAL);
 
@@ -146,28 +211,33 @@ public class Servidor implements AutoCloseable {
             // Usuario y contraseña ya venían detrás: cerrar sin leerlos podría descartar la respuesta
             recibir(canal, true, Canal.MAX_CREDENCIAL);
             recibir(canal, true, Canal.MAX_CREDENCIAL);
-            return;
+            return null;
         }
 
-        Executor.Sesion sesion = null;
-
-        for (int intento = 0; intento < MAX_INTENTOS && sesion == null; intento++) {
+        for (int intento = 0; intento < MAX_INTENTOS; intento++) {
 
             String usuario = recibir(canal, true, Canal.MAX_CREDENCIAL).toUpperCase(Locale.ROOT);
             String password = recibir(canal, true, Canal.MAX_CREDENCIAL);
 
-            sesion = autenticar(usuario, password.toCharArray(), origen);
-            canal.responder(new Canal.Respuesta(sesion != null, false, ""));
+            Executor.Sesion sesion = autenticar(usuario, password.toCharArray(), origen);
+
+            if (sesion != null) {
+                return new Entrada(sesion, saludo.equals(Canal.SALUDO_JSON));
+            }
+
+            canal.responder(new Canal.Respuesta(false, false, ""));
         }
 
-        if (sesion == null) {
-            return;
-        }
+        return null;
+    }
 
-        sesion.setJson(saludo.equals(Canal.SALUDO_JSON));
+    private void atender(Canal canal, Entrada entrada) throws IOException {
+
+        canal.responder(new Canal.Respuesta(true, false, ""));
+        entrada.sesion().setJson(entrada.json());
 
         // Al cerrarse deshace la transacción que quedara abierta
-        try (Executor.Sesion abierta = sesion) {
+        try (Executor.Sesion abierta = entrada.sesion()) {
 
             while (true) {
 
