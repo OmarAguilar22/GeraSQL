@@ -43,6 +43,7 @@ public final class Exportacion {
 
         // Las de las columnas SERIAL se crean con su tabla: solo falta por dónde iban
         Map<String, Integer> secuencias = new Secuencias(catalog, storage).todas();
+        Map<String, Integer> incrementos = new Secuencias(catalog, storage).incrementos();
         StringBuilder reinicios = new StringBuilder();
 
         for (TableSchema tabla : tablas) {
@@ -56,7 +57,8 @@ public final class Exportacion {
         }
 
         secuencias.forEach((nombre, siguiente) -> trozo.append("CREATE SEQUENCE ").append(nombre)
-                .append(" START WITH ").append(siguiente).append(";\n"));
+                .append(" START WITH ").append(siguiente)
+                .append(incrementos.containsKey(nombre) ? " INCREMENT BY " + incrementos.get(nombre) : "").append(";\n"));
 
         for (TableSchema tabla : tablas) {
 

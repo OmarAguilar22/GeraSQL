@@ -29,7 +29,10 @@ public class ConsultasCheck {
             distinto();
             union();
             devolver();
+            funciones();
             columnas();
+            secuencias();
+            eliminar();
 
             // Al reabrir, los programas guardados se vuelven a analizar
             sql("CREATE FUNCTION nivel(x INT) RETURNS TEXT BEGIN"
@@ -129,6 +132,26 @@ public class ConsultasCheck {
         falla("SELECT id AS x FROM t UNION SELECT id FROM t ORDER BY n");
         falla("SELECT id FROM t ORDER BY id UNION SELECT 1");
         falla("SELECT 1 UNION");
+
+        // Entre paréntesis, cada uno con su orden y sus límites
+        filas("(SELECT id AS x FROM t ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id FROM t ORDER BY id LIMIT 2) ORDER BY x", "1", "2", "5");
+        filas("SELECT 1 AS a UNION ALL (SELECT 1 UNION SELECT 1)", "1", "1");
+        filas("(SELECT id FROM t ORDER BY id LIMIT 3) ORDER BY id DESC LIMIT 2", "3", "2");
+        filas("(SELECT 7 AS a)", "7");
+        filas("((SELECT 1 AS a) UNION (SELECT 2)) LIMIT 1", "1");
+        filas("SELECT ((SELECT 1) + 2) AS a, ((SELECT 4) UNION SELECT 4) AS b", "3\t4");
+        filas("SELECT id FROM t WHERE id IN ((SELECT 1) UNION (SELECT 2))", "1", "2");
+        filas("SELECT id FROM t WHERE id IN ((SELECT 1), 5)", "1", "5");
+        filas("SELECT 1 AS a UNION ALL (SELECT NULL UNION ALL SELECT NULL)", "1", "NULL", "NULL");
+        filas("SELECT COUNT(*) FROM t WHERE EXISTS ((SELECT 1 WHERE t.id = 2) UNION (SELECT 1 WHERE t.id = 3))", "2");
+        contiene("INSERT INTO u ((SELECT 60, 'x') UNION ALL (SELECT 61, 'y'))", "Registros insertados: 2");
+        contiene("INSERT INTO u (SELECT 62, 'x')", "Registros insertados: 1");
+        sql("DO BEGIN FOR f IN ((SELECT 70 AS n) UNION SELECT 71) DO INSERT INTO u VALUES (f.n, 'f'); END FOR; END");
+        filas("SELECT id FROM u WHERE g = 'f'", "70", "71");
+        falla("(SELECT 1");
+        falla("(SELECT 1) UNION");
+        falla("(SELECT id FROM t) ORDER BY n");
+        falla("(".repeat(300) + "SELECT 1" + ")".repeat(300));
     }
 
     private static void devolver() {
@@ -148,6 +171,18 @@ public class ConsultasCheck {
         filas("SELECT COUNT(*) FROM r WHERE id >= 70", "0");
         falla("DO BEGIN INSERT INTO r (s) VALUES ('x') RETURNING id; END");
 
+        // UPDATE devuelve las filas como quedaron, y DELETE las que había
+        sql("CREATE TABLE w (id INT PRIMARY KEY, n INT, s TEXT)");
+        sql("INSERT INTO w VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')");
+        sql("CREATE TRIGGER doble BEFORE UPDATE ON w BEGIN SET NEW.s = UPPER(NEW.s); END");
+        filas("UPDATE w SET n = n + 1 WHERE id < 3 RETURNING id, n, s", "1\t11\tA", "2\t21\tB");
+        filas("UPDATE w SET n = 0 WHERE id = 99 RETURNING *");
+        filas("DELETE FROM w WHERE id = 2 RETURNING *", "2\t21\tB");
+        falla("DELETE FROM w RETURNING 1 / (id - 3)");
+        filas("SELECT COUNT(*) FROM w", "2");
+        filas("DELETE FROM w RETURNING w.id", "1", "3");
+        falla("DO BEGIN DELETE FROM w RETURNING id; END");
+
         // Hace falta poder leer la tabla
         sql("CREATE USER ana PASSWORD 'secreto-de-ana'");
         sql("CREATE TABLE p (id INT)");
@@ -156,6 +191,13 @@ public class ConsultasCheck {
         ana.execute("INSERT INTO p VALUES (1)", x -> { });
         try {
             ana.execute("INSERT INTO p VALUES (2) RETURNING id", x -> { });
+            throw new AssertionError("RETURNING debía pedir SELECT");
+        } catch (SecurityException e) {
+            // esperado
+        }
+        sql("GRANT DELETE ON p TO ana");
+        try {
+            ana.execute("DELETE FROM p RETURNING id", x -> { });
             throw new AssertionError("RETURNING debía pedir SELECT");
         } catch (SecurityException e) {
             // esperado
@@ -171,12 +213,125 @@ public class ConsultasCheck {
         ana.close();
     }
 
+    private static void funciones() {
+
+        filas("SELECT COALESCE(n, 0), COALESCE(g, 'nada'), COALESCE(NULL, d, 1) FROM t WHERE id IN (3, 4) ORDER BY id", "0\tb\t3.00", "10\tnada\t1");
+        filas("SELECT COALESCE(1, NEXTVAL('s')) AS a", "1");
+        filas("SELECT COALESCE(NEXTVAL('s'), 0) AS a", "4");
+        filas("SELECT COALESCE(NULL, NULL) IS NULL AS a", "true");
+        filas("SELECT COALESCE(SUM(n), 0) AS a FROM t WHERE id = 99", "0");
+        filas("SELECT COALESCE(f, '2030-01-01') AS a FROM t WHERE id = 4", "2030-01-01");
+        filas("SELECT NULLIF(n, 10) AS a FROM t WHERE id < 3 ORDER BY id", "NULL", "20");
+        filas("SELECT NULLIF(NEXTVAL('s'), 0) AS a", "5");
+        filas("SELECT ABS(-3), ABS(-1.50), ABS(NULL), MOD(7, 4), MOD(-7, 4)", "3\t1.50\tNULL\t3\t-3");
+        filas("SELECT TRIM('  a b ') || '|' || LTRIM(' a ') || '|' || RTRIM(' a ') || '|' AS a", "a b|a | a|");
+        filas("SELECT SUBSTRING('año😀x', 2, 3), SUBSTRING('abc', 2), SUBSTRING('abc', 0, 2), SUBSTRING('abc', 9) || '.'", "ño😀\tbc\ta\t.");
+        filas("SELECT LOCATE('x', '😀x'), LOCATE('a', 'aba', 2), LOCATE('z', 'aba'), LOCATE('a', 'aba', 9)", "2\t3\t0\t0");
+        filas("SELECT '50%' LIKE '50!%' ESCAPE '!', '50x' LIKE '50!%' ESCAPE '!', 'a\\b' LIKE 'a\\b' ESCAPE ''", "true\tfalse\ttrue");
+        filas("SELECT COUNT(*) FROM t a, t b", "25");
+        filas("SELECT COUNT(*) FROM t a CROSS JOIN t b WHERE a.id = b.id", "5");
+        filas("SELECT a.id FROM t a, t b JOIN t c ON c.id = b.id WHERE a.id = 1 AND b.id = 2", "1");
+
+        // Una rutina de un paquete con el nombre de una función nueva sigue siendo la suya
+        sql("CREATE PACKAGE pq AS FUNCTION trim(x TEXT) RETURNS TEXT BEGIN RETURN 'mia'; END;"
+                + " FUNCTION usar() RETURNS TEXT BEGIN RETURN TRIM(' a '); END; END");
+        filas("SELECT pq.usar(), TRIM(' a ')", "mia\ta");
+
+        falla("SELECT COALESCE(1, 'x')");
+        falla("SELECT COALESCE()");
+        falla("SELECT NULLIF(1)");
+        falla("SELECT MOD(1, 0)");
+        falla("SELECT ABS(-2147483647 - 1)");
+        falla("SELECT SUBSTRING('a')");
+        falla("SELECT SUBSTRING('a', 1, -1)");
+        falla("SELECT 'a' LIKE 'a!' ESCAPE '!'");
+        falla("SELECT 'a' LIKE 'a' ESCAPE '!!'");
+        falla("SELECT 1 FROM t a,");
+    }
+
     private static void columnas() {
+
+        // Las palabras nuevas siguen sirviendo como nombre de columna
+        sql("CREATE TABLE raras (case INT, distinct INT, limit INT)");
+        sql("INSERT INTO raras (case, distinct, limit) VALUES (1, 2, 3)");
+        filas("SELECT case, distinct FROM raras WHERE case = 1 AND distinct IN (2) ORDER BY case DESC, distinct", "1\t2");
+        filas("SELECT distinct, case + 1 AS b FROM raras", "2\t2");
+        filas("SELECT distinct AS d, COUNT(distinct), COUNT(DISTINCT distinct) FROM raras GROUP BY distinct", "2\t1\t1");
+        filas("SELECT DISTINCT distinct FROM raras", "2");
+        filas("SELECT DISTINCT limit FROM raras", "3");
+        filas("SELECT DISTINCT * FROM raras", "1\t2\t3");
+        filas("SELECT CASE raras.case WHEN 1 THEN case ELSE distinct END AS x FROM raras", "1");
+        filas("UPDATE raras SET case = case + 1, distinct = 5 WHERE case BETWEEN 0 AND 1 RETURNING case, distinct", "2\t5");
         sql("CREATE TABLE k (a INT, b VARCHAR(5) NOT NULL, c INT DEFAULT 7, PRIMARY KEY (c, a))");
         String todas = sql("SHOW COLUMNS");
         List<String> k = todas.lines().filter(l -> l.startsWith("K\t")).map(String::strip).toList();
         igual(List.of("K\ta\tINT\tfalse\tNULL\t2", "K\tb\tVARCHAR(5)\tfalse\tNULL\tNULL", "K\tc\tINT\tfalse\t7\t1").toString(), k.toString());
         igual("false", String.valueOf(todas.contains("SYS_")));
+    }
+
+    private static void secuencias() {
+
+        sql("CREATE SEQUENCE bloque START WITH 1 INCREMENT BY 50");
+        filas("SELECT NEXTVAL('bloque'), NEXTVAL('BLOQUE')", "1\t51");
+        filas("SHOW SEQUENCES", "BLOQUE\t50", "R_ID_SEQ\t1", "S\t1");
+        igual("true", String.valueOf(sql("EXPORT DATABASE").contains("CREATE SEQUENCE BLOQUE START WITH 101 INCREMENT BY 50;")));
+
+        // Solo se ven las que se pueden usar
+        Executor.Sesion ana = executor.abrirSesion("ana", "secreto-de-ana".toCharArray());
+        ana.setJson(true);
+        igual("[[\"secuencia\",\"TEXT\"],[\"incremento\",\"INT\"]]", json(ana, "SHOW SEQUENCES").strip());
+        ana.close();
+
+        // Al volver a crearla no conserva el incremento anterior, y al agotarse no da la vuelta
+        sql("DROP SEQUENCE bloque");
+        sql("CREATE SEQUENCE bloque");
+        filas("SELECT NEXTVAL('bloque'), NEXTVAL('bloque')", "1\t2");
+        sql("DROP SEQUENCE bloque");
+        sql("CREATE SEQUENCE bloque START WITH 2147483600 INCREMENT BY 50");
+        filas("SELECT NEXTVAL('bloque')", "2147483600");
+        falla("SELECT NEXTVAL('bloque')");
+        falla("CREATE SEQUENCE otra INCREMENT BY 0");
+        falla("DROP TABLE SYS_INCREMENTOS");
+        sql("DROP SEQUENCE bloque");
+    }
+
+    private static void eliminar() {
+
+        contiene("DROP TABLE IF EXISTS no_esta", "No existe TABLE: no_esta");
+        contiene("DROP SEQUENCE IF EXISTS no_esta", "No existe SEQUENCE: no_esta");
+        contiene("DROP SEQUENCE IF EXISTS s", "SEQUENCE eliminado: s");
+        falla("DROP SEQUENCE s");
+        sql("CREATE TABLE padre (id INT PRIMARY KEY, yo INT, FOREIGN KEY (yo) REFERENCES padre (id))");
+        sql("CREATE TABLE hija (p INT, FOREIGN KEY (p) REFERENCES padre (id))");
+        falla("DROP TABLE padre");
+        falla("DROP TABLE IF EXISTS padre");
+        falla("INSERT INTO hija VALUES (1)");
+
+        // CASCADE cambia hija: hay que poder cambiarla
+        igual("HIJA\t1\t1\tp\tPADRE\tid\tfalse|PADRE\t1\t1\tyo\tPADRE\tid\tfalse",
+                String.join("|", sql("SHOW FOREIGN KEYS").lines().skip(2).map(String::strip).toList()));
+        sql("CREATE UNIQUE INDEX doble_i ON hija (p)");
+        igual("true", String.valueOf(sql("SHOW INDEXES").lines().map(String::strip)
+                .anyMatch("HIJA\tdoble_i\ttrue\tfalse\t1\tp"::equalsIgnoreCase)));
+        falla("SHOW TABLES");
+
+        sql("CREATE USER eva PASSWORD 'secreto-de-eva'");
+        sql("GRANT CREATE TABLE TO eva");
+        sql("GRANT REFERENCES ON padre TO eva");
+        Executor.Sesion eva = executor.abrirSesion("eva", "secreto-de-eva".toCharArray());
+        eva.execute("CREATE TABLE suya (id INT PRIMARY KEY)", x -> { });
+        sql("CREATE TABLE ajena (s INT, FOREIGN KEY (s) REFERENCES suya (id))");
+        try {
+            eva.execute("DROP TABLE suya CASCADE", x -> { });
+            throw new AssertionError("CASCADE debía pedir permiso en ajena");
+        } catch (SecurityException e) {
+            // esperado
+        }
+        eva.close();
+
+        sql("DROP TABLE IF EXISTS padre CASCADE");
+        sql("INSERT INTO hija VALUES (1)");
+        filas("SELECT p FROM hija", "1");
     }
 
     private static String json(Executor.Sesion sesion, String consulta) {

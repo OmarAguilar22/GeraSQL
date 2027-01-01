@@ -4,7 +4,7 @@ import com.gerasql.parser.dto.Expression;
 
 import java.util.List;
 
-public class Insert implements Statement {
+public class Insert implements Modificacion {
 
     private final String tableName;
 
@@ -15,7 +15,6 @@ public class Insert implements Statement {
     private final List<List<Expression>> valores;
     private final Select select;
 
-    // Lo que pide RETURNING: null si no lleva, vacía si es *
     private final List<Select.Columna> devolver;
 
     public Insert(
@@ -29,6 +28,7 @@ public class Insert implements Statement {
         this.devolver = devolver;
     }
 
+    @Override
     public String getTableName() {
         return tableName;
     }
@@ -45,6 +45,7 @@ public class Insert implements Statement {
         return select;
     }
 
+    @Override
     public List<Select.Columna> getDevolver() {
         return devolver;
     }

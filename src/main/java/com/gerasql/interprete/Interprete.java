@@ -13,9 +13,10 @@ import com.gerasql.parser.app.CreateObject;
 import com.gerasql.parser.app.Delete;
 import com.gerasql.parser.app.Explain;
 import com.gerasql.parser.app.Insert;
+import com.gerasql.parser.app.Modificacion;
 import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Select;
-import com.gerasql.parser.app.ShowColumns;
+import com.gerasql.parser.app.Show;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Update;
 import com.gerasql.parser.dto.Column;
@@ -49,6 +50,7 @@ import java.util.TreeMap;
 import java.util.function.BinaryOperator;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -278,10 +280,15 @@ public class Interprete {
 
         if (stmt instanceof Select select) {
             mostrar(compilar(select, null, contexto), json, salida);
-        } else if (stmt instanceof Insert insert && insert.getDevolver() != null) {
-            mostrar(insertarYDevolver(insert, contexto), json, salida);
-        } else if (stmt instanceof ShowColumns) {
-            mostrar(columnasVisibles(usuario), json, salida);
+        } else if (stmt instanceof Modificacion cambio && cambio.getDevolver() != null) {
+            mostrar(modificarYDevolver(cambio, contexto), json, salida);
+        } else if (stmt instanceof Show show) {
+            mostrar(switch (show.que()) {
+                case "COLUMNS" -> columnasVisibles(usuario);
+                case "INDEXES" -> indicesVisibles(usuario);
+                case "FOREIGN KEYS" -> foraneasVisibles(usuario);
+                default -> secuenciasVisibles(usuario);
+            }, json, salida);
         } else if (stmt instanceof Explain explain) {
             salida.accept(String.join("\n", compilar(explain.select(), null, contexto).plan()));
         } else {
@@ -319,9 +326,9 @@ public class Interprete {
                         : "Registros insertados: " + filas;
             }
 
-            case Update update -> "Registros actualizados: " + actualizar(update, contexto);
+            case Update update -> "Registros actualizados: " + actualizar(update, contexto).size();
 
-            case Delete delete -> "Registros eliminados: " + eliminar(delete, contexto);
+            case Delete delete -> "Registros eliminados: " + eliminar(delete, contexto).size();
 
             case Call call -> {
                 List<String> salida = new ArrayList<>();
@@ -384,15 +391,72 @@ public class Interprete {
     // SELECT
     // =====================================
 
+    private List<TableSchema> tablasVisibles(User usuario) {
+        return catalog.getSchemas().values().stream()
+                .filter(s -> !Rutinas.SISTEMA.contains(s.getTableName()))
+                .filter(s -> usuario.isAdmin() || catalog.puede(usuario, Privilege.SELECT, s))
+                .sorted(Comparator.comparing(TableSchema::getTableName)).toList();
+    }
+
+    // Una fila por columna de cada índice
+    private Consulta indicesVisibles(User usuario) {
+
+        List<Row> filas = new ArrayList<>();
+
+        for (TableSchema tabla : tablasVisibles(usuario)) {
+            for (Index indice : tabla.getIndices()) {
+                for (int k = 0; k < indice.columnas().size(); k++) {
+                    filas.add(new Row(List.of(tabla.getTableName(), indice.nombre(), indice.unico(), indice.primario(), k + 1,
+                            tabla.getColumnas().get(indice.columnas().get(k)).getNombre())));
+                }
+            }
+        }
+
+        return new Consulta(List.of(new Column("tabla", "TEXT"), new Column("indice", "TEXT"), new Column("unico", "BOOL"),
+                new Column("primario", "BOOL"), new Column("posicion", "INT"), new Column("columna", "TEXT")),
+                destino -> filas.stream().allMatch(destino), List.of());
+    }
+
+    // Una fila por columna de cada clave foránea. numero las distingue dentro de su tabla
+    private Consulta foraneasVisibles(User usuario) {
+
+        List<Row> filas = new ArrayList<>();
+
+        for (TableSchema tabla : tablasVisibles(usuario)) {
+            for (int n = 0; n < tabla.getForaneas().size(); n++) {
+
+                ForeignKey foranea = tabla.getForaneas().get(n);
+                TableSchema otra = catalog.buscarTabla(foranea.tabla());
+
+                for (int k = 0; k < foranea.columnas().size(); k++) {
+                    filas.add(new Row(List.of(tabla.getTableName(), n + 1, k + 1,
+                            tabla.getColumnas().get(foranea.columnas().get(k)).getNombre(), otra.getTableName(),
+                            otra.getColumnas().get(foranea.referencias().get(k)).getNombre(), foranea.cascada())));
+                }
+            }
+        }
+
+        return new Consulta(List.of(new Column("tabla", "TEXT"), new Column("numero", "INT"), new Column("posicion", "INT"),
+                new Column("columna", "TEXT"), new Column("otra_tabla", "TEXT"), new Column("otra_columna", "TEXT"),
+                new Column("cascada", "BOOL")), destino -> filas.stream().allMatch(destino), List.of());
+    }
+
+    private Consulta secuenciasVisibles(User usuario) {
+
+        Secuencias secuencias = new Secuencias(catalog, storage);
+        Map<String, Integer> incrementos = secuencias.incrementos();
+        List<Row> filas = secuencias.todas().keySet().stream().filter(s -> usuario.esDueno(secuencias.duenoDe(s)))
+                .map(s -> new Row(List.of(s, incrementos.getOrDefault(s, 1)))).toList();
+
+        return new Consulta(List.of(new Column("secuencia", "TEXT"), new Column("incremento", "INT")),
+                destino -> filas.stream().allMatch(destino), List.of());
+    }
+
     private Consulta columnasVisibles(User usuario) {
 
         List<Row> filas = new ArrayList<>();
 
-        catalog.getSchemas().values().stream()
-                .filter(s -> !Rutinas.SISTEMA.contains(s.getTableName()))
-                .filter(s -> usuario.isAdmin() || catalog.puede(usuario, Privilege.SELECT, s))
-                .sorted(Comparator.comparing(TableSchema::getTableName))
-                .forEach(tabla -> {
+        tablasVisibles(usuario).forEach(tabla -> {
 
                     List<Integer> primaria = tabla.getIndices().stream().filter(Index::primario)
                             .findFirst().map(Index::columnas).orElse(List.of());
@@ -434,10 +498,8 @@ public class Interprete {
 
     private Consulta compilarUnion(Select select, Ambito exterior, Contexto contexto) {
 
-        List<Select> selects = new ArrayList<>(List.of(select.conjunto(List.of(), List.of(), null, null)));
-        select.uniones().forEach(union -> selects.add(union.select()));
-
-        List<Consulta> partes = selects.stream().map(s -> compilarSelect(s, exterior, contexto)).toList();
+        List<Select> selects = select.uniones().stream().map(Select.Union::select).toList();
+        List<Consulta> partes = selects.stream().map(s -> compilar(s, exterior, contexto)).toList();
         List<String> explicacion = new ArrayList<>();
         partes.forEach(parte -> explicacion.addAll(parte.plan()));
 
@@ -445,7 +507,7 @@ public class Interprete {
         int sinRepetir = -1;
 
         for (int k = 0; k < select.uniones().size(); k++) {
-            sinRepetir = select.uniones().get(k).todas() ? sinRepetir : k + 1;
+            sinRepetir = select.uniones().get(k).todas() ? sinRepetir : k;
         }
 
         int ultima = sinRepetir;
@@ -462,11 +524,7 @@ public class Interprete {
             List<String> tipos = new ArrayList<>();
 
             for (int p = 0; p < partes.size(); p++) {
-                // Un NULL escrito en la consulta vale para cualquier tipo
-                boolean nulo = !selects.get(p).columnas().isEmpty()
-                        && selects.get(p).columnas().get(k).expresion() instanceof Expression.Literal(Object valor)
-                        && valor == null;
-                tipos.add(nulo ? null : partes.get(p).columnas().get(k).getTipo());
+                tipos.add(esNull(selects.get(p), k) ? null : partes.get(p).columnas().get(k).getTipo());
             }
 
             String comun = tipoComun(tipos, "UNION");
@@ -534,6 +592,13 @@ public class Interprete {
                 entrega.terminar();
             }
         }, explicacion);
+    }
+
+    // Un NULL escrito en la consulta vale para cualquier tipo
+    private static boolean esNull(Select select, int columna) {
+        return !select.uniones().isEmpty() ? select.uniones().stream().allMatch(u -> esNull(u.select(), columna))
+                : !select.columnas().isEmpty()
+                && select.columnas().get(columna).expresion() instanceof Expression.Literal(Object valor) && valor == null;
     }
 
     // Para saber si dos filas son iguales: 1.0 y 1.00 lo son
@@ -1042,21 +1107,28 @@ public class Interprete {
     // INSERT, UPDATE Y DELETE
     // =====================================
 
-    private Consulta insertarYDevolver(Insert insert, Contexto contexto) {
+    private Consulta modificarYDevolver(Modificacion cambio, Contexto contexto) {
 
-        // Ver lo insertado es leer la tabla
-        TableSchema schema = abrir(insert.getTableName(), Privilege.SELECT, contexto);
-        Ambito.Fuente fuente = new Ambito.Fuente(insert.getTableName(), schema.getColumnas());
+        // Ver las filas es leer la tabla
+        TableSchema schema = abrir(cambio.getTableName(), Privilege.SELECT, contexto);
+        Ambito.Fuente fuente = new Ambito.Fuente(cambio.getTableName(), schema.getColumnas());
         Ambito ambito = new Ambito(contexto.ambito());
         ambito.agregar(fuente);
 
         List<Column> columnas = new ArrayList<>();
         List<Supplier<Object>> valores = new ArrayList<>();
-        proyectar(insert.getDevolver(), ambito, contexto, columnas, valores);
+        proyectar(cambio.getDevolver(), ambito, contexto, columnas, valores);
+
+        List<List<Object>> cambiadas = switch (cambio) {
+            case Insert insert -> insertar(insert, contexto);
+            case Update update -> actualizar(update, contexto);
+            case Delete delete -> eliminar(delete, contexto);
+            default -> throw new IllegalArgumentException("Instrucción no soportada");
+        };
 
         List<Row> filas = new ArrayList<>();
 
-        for (List<Object> nueva : insertar(insert, contexto)) {
+        for (List<Object> nueva : cambiadas) {
             comprobarTiempo();
             fuente.fila = nueva;
             filas.add(new Row(calcular(valores)));
@@ -1189,7 +1261,8 @@ public class Interprete {
         return fila;
     }
 
-    private int actualizar(Update update, Contexto contexto) {
+    // Devuelve las filas tal como quedaron
+    private List<List<Object>> actualizar(Update update, Contexto contexto) {
 
         TableSchema schema = abrir(update.getTableName(), Privilege.UPDATE, contexto);
 
@@ -1241,10 +1314,11 @@ public class Interprete {
             }
         });
 
-        return encontradas.size();
+        return nuevas;
     }
 
-    private int eliminar(Delete delete, Contexto contexto) {
+    // Devuelve las filas eliminadas
+    private List<List<Object>> eliminar(Delete delete, Contexto contexto) {
 
         TableSchema schema = abrir(delete.getTableName(), Privilege.DELETE, contexto);
 
@@ -1261,7 +1335,7 @@ public class Interprete {
 
         eliminarFilas(schema, encontradas, contexto);
 
-        return encontradas.size();
+        return encontradas.stream().map(u -> u.fila().getValores()).toList();
     }
 
     private void eliminarFilas(TableSchema schema, List<StorageEngine.Ubicacion> filas, Contexto contexto) {
@@ -1934,6 +2008,72 @@ public class Interprete {
         };
     }
 
+    // Calcula cada argumento una vez como mucho, y COALESCE para en el primero que no es NULL
+    private Compilada compilarNulos(Expression.Llamada llamada, Ambito ambito, Contexto contexto) {
+
+        List<Expression> argumentos = llamada.argumentos();
+
+        if (llamada.nombre().equalsIgnoreCase("COALESCE")) {
+
+            if (argumentos.isEmpty()) {
+                throw new IllegalArgumentException("COALESCE necesita algún argumento");
+            }
+
+            return unificar(argumentos, "COALESCE", ambito, contexto, valores -> () -> {
+
+                for (Supplier<Object> valor : valores) {
+
+                    Object encontrado = valor.get();
+
+                    if (encontrado != null) {
+                        return encontrado;
+                    }
+                }
+
+                return null;
+            });
+        }
+
+        if (argumentos.size() != 2) {
+            throw new IllegalArgumentException("NULLIF necesita 2 argumentos");
+        }
+
+        Object[] actual = new Object[1];
+        Compilada primero = compilar(argumentos.get(0), ambito, contexto);
+        Supplier<Object> iguales = compilarBinaria("=", argumentos.get(0), new Compilada(primero.tipo(), () -> actual[0]),
+                argumentos.get(1), compilar(argumentos.get(1), ambito, contexto)).valor();
+
+        return new Compilada(primero.tipo(), () -> {
+            actual[0] = primero.valor().get();
+            return iguales.get() == Boolean.TRUE ? null : actual[0];
+        });
+    }
+
+    // Varias expresiones de las que saldrá un solo valor: todas pasan al mismo tipo
+    private Compilada unificar(
+            List<Expression> expresiones, String donde, Ambito ambito, Contexto contexto,
+            Function<List<Supplier<Object>>, Supplier<Object>> elegir
+    ) {
+
+        List<Compilada> resultados = new ArrayList<>(expresiones.stream().map(e -> compilar(e, ambito, contexto)).toList());
+
+        // Un texto escrito toma el tipo de los demás, como al comparar
+        String esperado = resultados.stream().map(Compilada::tipo)
+                .filter(t -> t != null && !t.equals("TEXT")).findFirst().orElse(null);
+
+        for (int k = 0; k < resultados.size(); k++) {
+            resultados.set(k, adaptar(resultados.get(k), expresiones.get(k), esperado));
+        }
+
+        List<String> tipos = new ArrayList<>();
+        resultados.forEach(r -> tipos.add(r.tipo()));
+        String comun = tipoComun(tipos, donde);
+        Supplier<Object> elegido = elegir.apply(resultados.stream().map(Compilada::valor).toList());
+
+        return new Compilada(comun, comun != null && Tipos.esNumerico(comun)
+                ? () -> Tipos.convertir(elegido.get(), comun, zona) : elegido);
+    }
+
     private Compilada compilarCaso(Expression.Caso caso, Ambito ambito, Contexto contexto) {
 
         // El operando se calcula una vez, no en cada WHEN
@@ -1954,21 +2094,7 @@ public class Interprete {
 
         expresiones.add(caso.sino());
 
-        List<Compilada> resultados = new ArrayList<>(expresiones.stream().map(e -> compilar(e, ambito, contexto)).toList());
-
-        // Un texto escrito en una rama toma el tipo de las demás, como al comparar
-        String esperado = resultados.stream().map(Compilada::tipo)
-                .filter(t -> t != null && !t.equals("TEXT")).findFirst().orElse(null);
-
-        for (int k = 0; k < resultados.size(); k++) {
-            resultados.set(k, adaptar(resultados.get(k), expresiones.get(k), esperado));
-        }
-
-        List<String> tipos = new ArrayList<>();
-        resultados.forEach(r -> tipos.add(r.tipo()));
-        String comun = tipoComun(tipos, "CASE");
-
-        Supplier<Object> elegir = () -> {
+        return unificar(expresiones, "CASE", ambito, contexto, resultados -> () -> {
 
             actual[0] = operando.valor().get();
             int k = 0;
@@ -1977,11 +2103,8 @@ public class Interprete {
                 k++;
             }
 
-            return resultados.get(k).valor().get();
-        };
-
-        return new Compilada(comun, comun != null && Tipos.esNumerico(comun)
-                ? () -> Tipos.convertir(elegir.get(), comun, zona) : elegir);
+            return resultados.get(k).get();
+        });
     }
 
     // Con acceso a todas las columnas: se calcula fila a fila, no por grupo
@@ -2064,7 +2187,11 @@ public class Interprete {
 
     private Compilada compilarLlamada(Expression.Llamada llamada, Ambito ambito, Contexto contexto) {
 
-        if (Funciones.existe(llamada.nombre())) {
+        if (Funciones.existe(llamada.nombre()) && !rutinas.sustituye(llamada.nombre(), contexto.paquete())) {
+
+            if (llamada.nombre().equalsIgnoreCase("COALESCE") || llamada.nombre().equalsIgnoreCase("NULLIF")) {
+                return compilarNulos(llamada, ambito, contexto);
+            }
 
             List<Compilada> partes = llamada.argumentos().stream().map(a -> compilar(a, ambito, contexto)).toList();
             List<Supplier<Object>> valores = partes.stream().map(Compilada::valor).toList();

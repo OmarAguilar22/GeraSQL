@@ -114,7 +114,7 @@ A row is found with two numbers: page and slot. If the row moves inside its page
 - **If a value does not fit**, it goes to other pages and the row keeps where it starts.
 - **The catalog**, on page 0, remembers which tables, columns, indexes and permissions exist.
 - **The `DEFAULT`** of a column is stored in the catalog as SQL text, and computed on every `INSERT` that does not name it.
-- **A sequence** is a row in the `SYS_SECUENCIAS` table with the next number. `SERIAL` is an `INT` whose `DEFAULT` asks for that number.
+- **A sequence** is a row in the `SYS_SECUENCIAS` table with the next number. If it does not advance one by one, `SYS_INCREMENTOS` says by how much. `SERIAL` is an `INT` whose `DEFAULT` asks for that number.
 
 The **cache** keeps recently used pages in memory. When it is full, it drops the one that has gone unused the longest.
 
@@ -259,7 +259,7 @@ What a connector needs. Integers are 4 bytes, big-endian, and a **message** is i
 
 A **response** is zero or more parts (byte `0` and a message) and an ending: byte `1` if it succeeded or `2` if it failed, one byte telling whether a transaction is open, and a message with the error. The parts are joined and read line by line, each one in JSON:
 
-- A `SELECT`, an `INSERT ... RETURNING` or a `SHOW COLUMNS` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
+- A `SELECT`, a `SHOW` or a change with `RETURNING` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
 - Everything else is strings with the server's message, `"Registros actualizados: 3"`.
 
 ## 10. Programs
@@ -339,7 +339,7 @@ Count the rows again: none are missing.
 
 The tests in `src/test` also teach: they show what must happen in each case, and what must fail.
 
-**Ideas for your first change**, from easier to harder: a `TRIM` function, a `NULLIF` function, `UPDATE ... RETURNING` and `EXCEPT`.
+**Ideas for your first change**, from easier to harder: a `REPLACE` function, a `ROUND` function, `EXCEPT` and `ALTER TABLE ... ADD COLUMN`.
 
 ## 13. Glossary
 

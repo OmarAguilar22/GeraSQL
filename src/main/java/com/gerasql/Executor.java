@@ -29,10 +29,11 @@ import com.gerasql.parser.app.Export;
 import com.gerasql.parser.app.Grant;
 import com.gerasql.parser.app.GrantCreate;
 import com.gerasql.parser.app.Insert;
+import com.gerasql.parser.app.Modificacion;
 import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Secuencia;
 import com.gerasql.parser.app.Select;
-import com.gerasql.parser.app.ShowColumns;
+import com.gerasql.parser.app.Show;
 import com.gerasql.parser.app.SetZona;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Transaction;
@@ -175,7 +176,7 @@ public class Executor implements Conexion {
 
             // Un SELECT con NEXTVAL también escribe
             boolean consulta = (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export
-                    || stmt instanceof ShowColumns)
+                    || stmt instanceof Show)
                     && tokens.stream().noneMatch(t -> t.getValor().equalsIgnoreCase("NEXTVAL"));
 
             if (!enTransaccion && consulta) {
@@ -726,7 +727,7 @@ public class Executor implements Conexion {
             case Explain explain -> {
             }
 
-            case ShowColumns columnas -> {
+            case Show show -> {
             }
 
             case Export export -> {
@@ -791,8 +792,19 @@ public class Executor implements Conexion {
             }
 
             case DropObject drop -> {
+                if (drop.siExiste() && !existe(drop)) {
+                    break;
+                }
+
                 switch (drop.tipo()) {
-                    case "TABLE" -> exigirTabla(actual, drop.nombre());
+                    case "TABLE" -> {
+                        exigirTabla(actual, drop.nombre());
+                        // CASCADE también cambia las tablas que apuntan a esta
+                        if (drop.cascada()) {
+                            restricciones.apuntanA(catalog.buscarTabla(drop.nombre()))
+                                    .forEach(otra -> exigirTabla(actual, otra.getTableName()));
+                        }
+                    }
                     case "INDEX" -> exigirTabla(actual, restricciones.tablaDelIndice(drop.nombre()).getTableName());
                     case "SCHEMA" -> exigirDueno(actual, null, drop.nombre());
                     case "SEQUENCE" -> exigirDueno(actual, secuencias().duenoDe(drop.nombre()), drop.nombre());
@@ -837,9 +849,14 @@ public class Executor implements Conexion {
         }
     }
 
+    private boolean existe(DropObject drop) {
+        return drop.tipo().equals("TABLE") ? catalog.existeTabla(drop.nombre())
+                : secuencias().todas().containsKey(drop.nombre().toUpperCase(Locale.ROOT));
+    }
+
     private static boolean devuelveFilas(Statement stmt) {
-        return stmt instanceof Select || stmt instanceof ShowColumns
-                || stmt instanceof Insert insert && insert.getDevolver() != null;
+        return stmt instanceof Select || stmt instanceof Show
+                || stmt instanceof Modificacion cambio && cambio.getDevolver() != null;
     }
 
     private void ejecutar(Statement stmt, String sql, Consumer<String> salida) {
@@ -891,7 +908,7 @@ public class Executor implements Conexion {
             case Secuencia secuencia -> {
 
                 if (secuencia.crear()) {
-                    secuencias().crear(secuencia.nombre(), secuencia.valor(), dueno);
+                    secuencias().crear(secuencia.nombre(), secuencia.valor(), secuencia.incremento(), dueno);
                 } else {
                     secuencias().reiniciar(secuencia.nombre(), secuencia.valor());
                 }
@@ -911,10 +928,14 @@ public class Executor implements Conexion {
 
             case DropObject drop -> {
 
+                if (drop.siExiste() && !existe(drop)) {
+                    return "No existe " + drop.tipo() + ": " + drop.nombre();
+                }
+
                 switch (drop.tipo()) {
                     case "TABLE" -> {
                         Rutinas.impedirSistema(drop.nombre());
-                        restricciones.eliminarTabla(catalog.buscarTabla(drop.nombre()));
+                        restricciones.eliminarTabla(catalog.buscarTabla(drop.nombre()), drop.cascada());
                     }
                     case "SCHEMA" -> esquemas().eliminar(drop.nombre());
                     case "INDEX" -> restricciones.eliminarIndice(drop.nombre());

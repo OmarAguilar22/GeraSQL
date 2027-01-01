@@ -228,6 +228,7 @@ CREATE TABLE sesiones (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), producto I
 INSERT INTO sesiones (producto) VALUES (1);
 SELECT * FROM sesiones;
 CREATE SEQUENCE folio START WITH 1000;
+CREATE SEQUENCE bloques INCREMENT BY 50;
 SELECT NEXTVAL('folio');
 ALTER SEQUENCE folio RESTART WITH 5000;
 ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
@@ -240,7 +241,7 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 | `SERIAL` | Entero que aumenta solo: 1, 2, 3... Incluye `NOT NULL`, pero no `PRIMARY KEY` |
 | `DEFAULT valor` | Valor si no se indica la columna. Admite valores, cuentas y funciones del sistema |
 | `NOT NULL` | No admite `NULL`. Se pone o quita después con `ALTER COLUMN c SET NOT NULL` o `DROP NOT NULL` |
-| `CREATE SEQUENCE` | Contador independiente. `NEXTVAL('nombre')` da el siguiente número |
+| `CREATE SEQUENCE` | Contador independiente. `NEXTVAL('nombre')` da el siguiente número. Avanza de uno en uno, o lo que diga `INCREMENT BY` |
 
 - Una columna `SERIAL` usa la secuencia `TABLA_COLUMNA_SEQ`, que se borra con la tabla. Si insertas tú los números, ajústala después con `ALTER SEQUENCE ... RESTART WITH`.
 - Para conocer el número antes de insertar, pídelo con `SELECT NEXTVAL('productos_id_seq')` e insértalo tú.
@@ -259,19 +260,26 @@ UPDATE archivo SET nombre = (SELECT UPPER(p.nombre) FROM productos p WHERE p.id 
 - **`UPDATE`** admite un `SELECT` entre paréntesis en `SET` y en `WHERE`. En `SET` debe dar una sola columna y como máximo una fila. Si no encuentra ninguna, guarda `NULL`: el `WHERE` del ejemplo evita que ocurra.
 - Hace falta permiso de `SELECT` en las tablas que se leen.
 
-### Recuperar lo que se insertó
+### Recuperar las filas que cambian
 
 ```sql
 INSERT INTO clientes (nombre) VALUES ('Ana'), ('Luis') RETURNING id;
+UPDATE productos SET precio = precio * 2 WHERE id = 1 RETURNING id, precio;
+DELETE FROM pedidos WHERE id = 10 RETURNING *;
 ```
 
-- `RETURNING` devuelve cada fila como quedó guardada, con su `id` y lo que cambiaran los triggers. `RETURNING *` da todas las columnas.
+- En `INSERT` y `UPDATE`, `RETURNING` devuelve cada fila como quedó guardada, con su `id` y lo que cambiaran los triggers. En `DELETE`, la fila que había. `RETURNING *` da todas las columnas.
 - Hace falta permiso de `SELECT` en la tabla.
 - No se puede usar dentro de un programa.
 
+### Eliminar tablas
+
+- `DROP TABLE IF EXISTS nombre` no falla si la tabla no existe. También vale con `DROP SEQUENCE`.
+- `DROP TABLE nombre CASCADE` quita además las claves foráneas de otras tablas que apuntan a ella. Las filas de esas tablas se quedan. Hay que ser dueño de todas.
+
 ### Ver las tablas
 
-`SHOW COLUMNS` muestra las columnas de todas las tablas que puedes leer: tipo, si admiten `NULL`, valor por defecto y posición en la clave primaria.
+`SHOW COLUMNS` muestra las columnas de todas las tablas que puedes leer: tipo, si admiten `NULL`, valor por defecto y posición en la clave primaria. `SHOW INDEXES` y `SHOW FOREIGN KEYS` muestran los índices y las claves foráneas de esas tablas, y `SHOW SEQUENCES`, las secuencias que puedes usar.
 
 ### Esquemas
 
@@ -301,12 +309,12 @@ SELECT nombre FROM clientes UNION SELECT nombre FROM productos ORDER BY nombre L
 EXPLAIN SELECT * FROM pedidos WHERE id = 10;
 ```
 
-- `JOIN`, `LEFT JOIN`, `RIGHT JOIN` y `FULL JOIN`.
-- En `LIKE`, `%` es cualquier texto y `_` un carácter. `\` delante les quita ese significado. Distingue mayúsculas y acentos.
+- `JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN` y `CROSS JOIN`. `FROM a, b` es lo mismo que `a CROSS JOIN b`: junta cada fila con todas.
+- En `LIKE`, `%` es cualquier texto y `_` un carácter. `\` delante les quita ese significado, u otro carácter si lo indicas: `LIKE '50!%' ESCAPE '!'`. Distingue mayúsculas y acentos.
 - `BETWEEN` incluye los dos extremos.
 - **`CASE`** también admite `CASE columna WHEN valor THEN ...`. Sin `ELSE`, lo que no coincide da `NULL`. Todas las ramas deben dar el mismo tipo, o números.
 - **`DISTINCT`** quita las filas repetidas. Con él, `ORDER BY` solo puede usar lo que está en el `SELECT`. También vale en `COUNT`, `SUM` y `AVG`.
-- **`UNION`** junta varios `SELECT` y quita las repetidas; `UNION ALL` las deja. Deben tener las mismas columnas, con tipos compatibles. Los nombres salen del primero, y `ORDER BY` y `LIMIT` valen para el conjunto.
+- **`UNION`** junta varios `SELECT` y quita las repetidas; `UNION ALL` las deja. Deben tener las mismas columnas, con tipos compatibles. Los nombres salen del primero, y `ORDER BY` y `LIMIT` valen para el conjunto. Para que valgan para uno solo, ponlo entre paréntesis: `(SELECT ... LIMIT 5) UNION (SELECT ... LIMIT 5)`.
 - `COLLATE 'es'` ordena con las reglas de un idioma.
 - `EXPLAIN` muestra cómo se buscarán las filas y qué índices se usan.
 - Entre enteros la división es entera: `7 / 2` da 3 y `7 / 2.0` da 3.5.
@@ -336,6 +344,12 @@ SELECT datos ->> 'envio', datos -> 'articulos' ->> 0 FROM pedidos WHERE id = 10;
 |---|---|
 | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` | Agregados |
 | `UPPER(t)`, `LOWER(t)`, `UNACCENT(t)` | Mayúsculas, minúsculas y texto sin acentos |
+| `TRIM(t)`, `LTRIM(t)`, `RTRIM(t)` | Quitan los espacios de los dos lados, del principio o del final |
+| `SUBSTRING(t, inicio, largo)` | Parte de un texto. La primera letra es la 1; sin `largo`, hasta el final |
+| `LOCATE(buscado, t)` | En qué letra empieza un texto dentro de otro, o 0 si no está |
+| `COALESCE(a, b, ...)` | El primero que no es `NULL` |
+| `NULLIF(a, b)` | `NULL` si son iguales; si no, `a` |
+| `ABS(n)`, `MOD(a, b)` | Valor sin signo y resto de la división |
 | `LENGTH(v)` | Caracteres de un texto o bytes de un `BLOB` |
 | `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE` | Momento y fecha actuales |
 | `GEN_RANDOM_UUID()` | Un `UUID` nuevo |
@@ -613,7 +627,7 @@ with gerasql.conectar(host='192.168.0.10', port=5454,
 - **Los valores van aparte, con `?`.** El conector los escapa y evita la inyección SQL. En Node.js se escriben dentro de la consulta: ``db.query`... WHERE cliente = ${nombre}` ``.
 - **Los tipos se conservan** en casi todos: un `INT` llega como número y `NULL` como el nulo del lenguaje. `DECIMAL` y las fechas llegan como texto, para no perder dígitos. En C y C++ todo llega como texto, salvo `NULL` y los bytes de un `BLOB`.
 - **Cada conexión atiende una consulta a la vez.**
-- **El de Java incluye un driver JDBC.** No hay driver ODBC.
+- **El de Java incluye un driver JDBC y un dialecto de Hibernate**, con la API Criteria. No hay driver ODBC.
 
 ### Escribir otro conector
 
@@ -630,9 +644,8 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 - Una transacción debe caber en memoria.
 - Al abrir, se lee el archivo entero para comprobarlo.
 - `LIKE` recorre toda la tabla. Las columnas JSON no admiten índice.
-- `RETURNING` solo existe en `INSERT`, no en `UPDATE` ni en `DELETE`.
-- En un `UNION`, los `SELECT` no pueden ir entre paréntesis.
-- Si una columna se llama `case` o `distinct`, al consultarla hay que escribir su tabla delante: `tabla.case`.
+- No se pueden añadir ni quitar columnas a una tabla ya creada.
+- Una columna se puede llamar `case` o `distinct`. Si detrás va un signo menos, un paréntesis u otro nombre, escribe su tabla delante: `tabla.distinct - 1`.
 
 ## Desarrollo
 
