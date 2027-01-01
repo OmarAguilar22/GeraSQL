@@ -44,6 +44,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -52,6 +53,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BinaryOperator;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -67,6 +70,10 @@ public class Interprete {
     private static final int MAX_TEXTO = 1_000_000;
     private static final int MAX_PATRON = 1000;
     private static final int TROZO = 32_000;
+    private static final int MAX_JUNTO = 16 * 1024 * 1024;
+
+    // Una consulta recursiva que no termina llenaría la memoria antes de agotar su tiempo
+    private static final int MAX_RECURSIVAS = 1_000_000;
 
     // Resultado de resolver una expresión: su tipo (sin precisión, o null si es NULL) y cómo calcularla
     private record Compilada(String tipo, Supplier<Object> valor) {
@@ -90,17 +97,29 @@ public class Interprete {
         private Object menor;
         private Object mayor;
 
-        Estado(boolean distinto) {
+        private final List<Fragmento> fragmentos = new ArrayList<>();
+        private final Comparator<List<Object>> orden;
+
+        // orden solo lo usa STRING_AGG, y puede ser null
+        Estado(boolean distinto, Comparator<List<Object>> orden) {
+            this.orden = orden;
             vistos = distinto ? new HashSet<>() : null;
         }
 
-        void agregar(Object valor) {
+        void agregar(Object recibido) {
+
+            Object valor = recibido instanceof Fragmento f ? f.texto() : recibido;
 
             if (valor == null || vistos != null && !vistos.add(Tipos.llave(valor))) {
                 return;
             }
 
             cuenta++;
+
+            if (recibido instanceof Fragmento fragmento) {
+                fragmentos.add(fragmento);
+                return;
+            }
 
             if (valor instanceof Integer numero) {
                 suma += numero;
@@ -114,6 +133,27 @@ public class Interprete {
             mayor = mayor == null || Tipos.comparar(valor, mayor) > 0 ? valor : mayor;
         }
 
+        // Cada separador va delante de su texto, como en PostgreSQL
+        private String juntar() {
+
+            if (orden != null) {
+                fragmentos.sort(Comparator.comparing(Fragmento::claves, orden));
+            }
+
+            StringBuilder texto = new StringBuilder(fragmentos.get(0).texto());
+
+            for (Fragmento fragmento : fragmentos.subList(1, fragmentos.size())) {
+
+                texto.append(fragmento.separador() == null ? "" : fragmento.separador()).append(fragmento.texto());
+
+                if (texto.length() > MAX_JUNTO) {
+                    throw new IllegalArgumentException("STRING_AGG supera los 16 MB");
+                }
+            }
+
+            return texto.toString();
+        }
+
         Object resultado(String funcion) {
 
             // Sin valores, todas menos COUNT devuelven NULL
@@ -124,6 +164,7 @@ public class Interprete {
             return switch (funcion) {
                 case "COUNT" -> cuenta;
                 case "MIN" -> menor;
+                case "STRING_AGG" -> juntar();
                 case "MAX" -> mayor;
                 case "AVG" -> sumaExacta == null ? (int) (suma / cuenta) : Tipos.operar("/", sumaExacta, cuenta);
                 default -> {
@@ -141,21 +182,115 @@ public class Interprete {
         }
     }
 
+    // Lo que STRING_AGG recibe de cada fila
+    private record Fragmento(String texto, String separador, List<Object> claves) {
+    }
+
     // Un COUNT, SUM... de la consulta. actual es el estado del grupo que se está calculando
     private static class Acumulador {
 
         private final boolean distinto;
         private final Supplier<Object> argumento;
+        private final Comparator<List<Object>> orden;
         private Estado actual;
 
-        Acumulador(boolean distinto, Supplier<Object> argumento) {
+        Acumulador(boolean distinto, Supplier<Object> argumento, Comparator<List<Object>> orden) {
             this.distinto = distinto;
             this.argumento = argumento;
+            this.orden = orden;
+        }
+
+        Estado nuevo() {
+            return new Estado(distinto, orden);
         }
     }
 
     // Agrupación de la consulta cuyo ámbito es ambito
     private record Agrupacion(Ambito ambito, List<Expression> claves, List<Acumulador> acumuladores) {
+    }
+
+    // Una función con OVER. Se calcula cuando ya se conocen todas las filas
+    private static class Ventana {
+
+        private final List<Supplier<Object>> particion;
+        private final List<Supplier<Object>> claves;
+        private final Comparator<List<Object>> orden;
+        private final List<Supplier<Object>> argumentos;
+        private final BiConsumer<Ventana, List<Integer>> calculo;
+
+        // De cada fila
+        private final List<List<Object>> grupos = new ArrayList<>();
+        private final List<List<Object>> ordenes = new ArrayList<>();
+        private final List<List<Object>> valores = new ArrayList<>();
+        private Object[] resultados;
+
+        // La fila que se está entregando
+        private int actual;
+
+        Ventana(
+                List<Supplier<Object>> particion, List<Supplier<Object>> claves, Comparator<List<Object>> orden,
+                List<Supplier<Object>> argumentos, BiConsumer<Ventana, List<Integer>> calculo
+        ) {
+            this.particion = particion;
+            this.claves = claves;
+            this.orden = orden;
+            this.argumentos = argumentos;
+            this.calculo = calculo;
+        }
+
+        void anotar() {
+            List<Object> grupo = calcular(particion);
+            grupo.replaceAll(Tipos::llave);
+            grupos.add(grupo);
+            ordenes.add(calcular(claves));
+            valores.add(calcular(argumentos));
+        }
+
+        // Las que empatan en ORDER BY
+        boolean empatan(int a, int b) {
+            return orden.compare(ordenes.get(a), ordenes.get(b)) == 0;
+        }
+
+        void terminar() {
+
+            resultados = new Object[grupos.size()];
+            Map<List<Object>, List<Integer>> filas = new LinkedHashMap<>();
+
+            for (int i = 0; i < grupos.size(); i++) {
+                filas.computeIfAbsent(grupos.get(i), g -> new ArrayList<>()).add(i);
+            }
+
+            for (List<Integer> grupo : filas.values()) {
+                grupo.sort(Comparator.comparing(ordenes::get, orden));
+                calculo.accept(this, grupo);
+            }
+
+            // Por si la consulta se vuelve a ejecutar
+            grupos.clear();
+            ordenes.clear();
+            valores.clear();
+        }
+    }
+
+    // Las filas de una consulta con ventanas, para volver a ponerlas cuando estén calculadas
+    private record Visitada(List<List<Object>> filas, List<Estado> estados) {
+    }
+
+    // NULL va primero en ASC y último en DESC
+    private static Comparator<List<Object>> comparador(List<Order> orden) {
+
+        Comparator<List<Object>> comparador = (a, b) -> 0;
+
+        for (int k = 0; k < orden.size(); k++) {
+
+            int indice = k;
+            Comparator<List<Object>> columna = Comparator.comparing(
+                    claves -> claves.get(indice), Comparator.nullsFirst(Tipos::comparar));
+
+            comparador = comparador.thenComparing(orden.get(k).descendente() ? columna.reversed() : columna);
+        }
+
+        return comparador;
     }
 
     // Ordena si hace falta, salta las primeras filas y para al llegar al máximo
@@ -180,21 +315,7 @@ public class Interprete {
             this.maximo = maximo;
             ordenar = !orden.isEmpty();
 
-            Comparator<Resultado> comparador = (a, b) -> 0;
-
-            for (int k = 0; k < orden.size(); k++) {
-
-                int indice = k;
-
-                // NULL va primero en ASC y último en DESC
-                Comparator<Resultado> columna = Comparator.comparing(
-                        r -> r.claves().get(indice), Comparator.nullsFirst(Tipos::comparar)
-                );
-
-                comparador = comparador.thenComparing(orden.get(k).descendente() ? columna.reversed() : columna);
-            }
-
-            this.comparador = comparador;
+            this.comparador = Comparator.comparing(Resultado::claves, comparador(orden));
         }
 
         // false si ya no hacen falta más
@@ -249,6 +370,17 @@ public class Interprete {
     private Adelanto adelanto;
     private IntPredicate cambiada;
 
+    // Los de la sesión que ejecuta la instrucción; null si solo lee
+    public interface Candados {
+
+        // deLaTransaccion: se suelta al terminarla. esperar: si lo tiene otra sesión, espera en vez de devolver false
+        boolean tomar(long clave, boolean deLaTransaccion, boolean esperar);
+
+        boolean soltar(long clave);
+    }
+
+    private Candados candados;
+
     // null si se toman con el mismo catálogo
     private ToLongFunction<String> secuenciaAparte;
 
@@ -258,6 +390,15 @@ public class Interprete {
 
     // La consulta agrupada que se está compilando; null si no hay
     private Agrupacion agrupacion;
+
+    // Las funciones con OVER de la consulta que se está compilando, null donde no se admiten
+    private List<Ventana> ventanas;
+
+    // Las tablas de WITH ya compiladas. null mientras se compila la parte no recursiva de la suya
+    private Map<Select.Derivada, Consulta> vistas;
+
+    // De las recursivas a medio calcular, las filas del paso anterior
+    private final Map<Select.Derivada, List<Row>> pasos = new IdentityHashMap<>();
 
     // Tiempo máximo de cada instrucción en nanosegundos, 0 si no hay, y cuándo vence la actual
     private long limite;
@@ -287,6 +428,10 @@ public class Interprete {
     // SELECT, EXPLAIN, SHOW COLUMNS, INSERT, UPDATE, DELETE o CALL. El resultado se entrega por partes
     // En una transacción, los números de una secuencia se toman fuera de ella: si no, dos que insertan en la misma
     // tabla tendrían que esperarse
+    public void setCandados(Candados candados) {
+        this.candados = candados;
+    }
+
     public void setSecuenciaAparte(ToLongFunction<String> secuenciaAparte) {
         this.secuenciaAparte = secuenciaAparte;
     }
@@ -297,6 +442,9 @@ public class Interprete {
         vencimiento = System.nanoTime() + limite;
         enUso.clear();
         agrupacion = null;
+        ventanas = null;
+        vistas = null;
+        pasos.clear();
     }
 
     public void ejecutar(Statement stmt, User usuario, ZoneId zona, boolean json, Consumer<String> salida) {
@@ -306,8 +454,7 @@ public class Interprete {
         Contexto contexto = new Contexto(List.of(usuario), false, 0, null, null, null);
 
         if (stmt instanceof SelectParaCambiar cambio) {
-            bloquearFilas(cambio.select(), contexto);
-            mostrar(compilar(cambio.select(), null, contexto), json, salida);
+            mostrar(compilar(paraCambiar(cambio.select(), contexto), null, contexto), json, salida);
         } else if (stmt instanceof Select select) {
             mostrar(compilar(select, null, contexto), json, salida);
         } else if (stmt instanceof Modificacion cambio && cambio.getDevolver() != null) {
@@ -518,6 +665,67 @@ public class Interprete {
                 destino -> filas.stream().allMatch(destino), List.of());
     }
 
+    // Tablas de sistema por las que preguntan los programas hechos para PostgreSQL. null si no es una de ellas
+    // Los nombres van en minúsculas, como allí los que se escriben sin comillas
+    // shortcut: las PG_ están vacías, y quien mire en ellas creerá que no hay índices: rellenarlas si algún programa lo necesita
+    private Consulta delSistema(String nombre, Contexto contexto) {
+
+        String columnas = switch (nombre.toUpperCase(Locale.ROOT).replaceFirst("^PG_CATALOG\\.", "")) {
+            case "INFORMATION_SCHEMA.TABLES" -> "table_schema,table_name,table_type";
+            case "INFORMATION_SCHEMA.COLUMNS" -> "table_schema,table_name,column_name,data_type,is_nullable,column_default,ordinal_position";
+            case "PG_TYPE" -> "typname,typtype,oid,typarray,typelem,typnamespace,typrelid,typbasetype";
+            case "PG_CLASS" -> "relname,oid,relkind,relnamespace";
+            case "PG_NAMESPACE" -> "nspname,oid";
+            case "PG_RANGE" -> "rngtypid,rngsubtype";
+            case "PG_ENUM" -> "enumlabel,enumtypid,enumsortorder,oid";
+            default -> null;
+        };
+
+        if (columnas == null) {
+            return null;
+        }
+
+        List<Row> filas = new ArrayList<>();
+        boolean tablas = columnas.contains("table_type");
+
+        if (columnas.startsWith("table_schema")) {
+            tablasVisibles(contexto.usuarios().get(0)).forEach(tabla -> {
+
+                int punto = tabla.getTableName().indexOf('.');
+                String esquema = punto < 0 ? "public" : tabla.getTableName().substring(0, punto).toLowerCase(Locale.ROOT);
+                String sola = tabla.getTableName().substring(punto + 1).toLowerCase(Locale.ROOT);
+
+                if (tablas) {
+                    filas.add(new Row(Arrays.asList(esquema, sola, "BASE TABLE")));
+                    return;
+                }
+
+                for (int k = 0; k < tabla.getColumnas().size(); k++) {
+
+                    Column columna = tabla.getColumnas().get(k);
+                    int posicion = k;
+                    boolean primaria = tabla.getIndices().stream().anyMatch(i -> i.primario() && i.columnas().contains(posicion));
+
+                    filas.add(new Row(Arrays.asList(esquema, sola, columna.getNombre(), switch (columna.getTipo()) {
+                        case "INT" -> "integer";
+                        case "DECIMAL" -> "numeric";
+                        case "FLOAT" -> "double precision";
+                        case "BOOL" -> "boolean";
+                        case "TIMESTAMP" -> "timestamp without time zone";
+                        case "TIMESTAMPTZ" -> "timestamp with time zone";
+                        case "JSON" -> "jsonb";
+                        case "BLOB" -> "bytea";
+                        default -> columna.getTipo().toLowerCase(Locale.ROOT);
+                    }, primaria || tabla.getNoNulas().contains(k) ? "NO" : "YES", columna.getDefecto(), k + 1)));
+                }
+            });
+        }
+
+        return new Consulta(Arrays.stream(columnas.split(","))
+                .map(c -> new Column(c, c.equals("ordinal_position") || c.contains("oid") ? "INT" : "TEXT")).toList(),
+                destino -> filas.stream().allMatch(destino), List.of());
+    }
+
     private String consultar(Select select, Contexto contexto) {
         StringBuilder texto = new StringBuilder();
         mostrar(compilar(select, contexto.ambito(), contexto), false, texto::append);
@@ -527,13 +735,20 @@ public class Interprete {
     private Consulta compilar(Select select, Ambito exterior, Contexto contexto) {
 
         Agrupacion externa = agrupacion;
+        List<Ventana> deFuera = ventanas;
+        boolean primera = vistas == null;
+
         agrupacion = null;
+        ventanas = null;
+        vistas = primera ? new IdentityHashMap<>() : vistas;
 
         try {
             return select.uniones().isEmpty()
                     ? compilarSelect(select, exterior, contexto) : compilarUnion(select, exterior, contexto);
         } finally {
             agrupacion = externa;
+            ventanas = deFuera;
+            vistas = primera ? null : vistas;
         }
     }
 
@@ -639,7 +854,7 @@ public class Interprete {
     private static boolean esNull(Select select, int columna) {
         return !select.uniones().isEmpty() ? select.uniones().stream().allMatch(u -> esNull(u.select(), columna))
                 : !select.columnas().isEmpty()
-                && select.columnas().get(columna).expresion() instanceof Expression.Literal(Object valor) && valor == null;
+                && select.columnas().get(columna).expresion() instanceof Expression.Literal l && l.valor() == null;
     }
 
     // Para saber si dos filas son iguales: 1.0 y 1.00 lo son
@@ -708,6 +923,22 @@ public class Interprete {
 
         for (Select.Tabla tabla : select.tablas()) {
 
+            if (tabla.derivada() != null) {
+                tablas.add(derivada(tabla, ambito, exterior, contexto));
+                continue;
+            }
+
+            Consulta sistema = catalog.existeTabla(tabla.nombre()) ? null : delSistema(tabla.nombre(), contexto);
+
+            if (sistema != null) {
+                Ambito.Fuente fuente = new Ambito.Fuente(tabla.alias() != null ? tabla.alias()
+                        : tabla.nombre().substring(tabla.nombre().indexOf('.') + 1), sistema.columnas());
+                ambito.agregar(fuente);
+                tablas.add(new Planificador.Tabla(fuente, null, tabla.externa(), tabla.conserva(),
+                        filtros(tabla.on(), ambito, contexto), new Planificador.Derivada(sistema::filas, Set.of(), true)));
+                continue;
+            }
+
             TableSchema schema = abrir(tabla.nombre(), Privilege.SELECT, contexto);
             Ambito.Fuente fuente = new Ambito.Fuente(
                     tabla.alias() == null ? tabla.nombre() : tabla.alias(), schema.getColumnas()
@@ -755,6 +986,8 @@ public class Interprete {
 
         List<Column> columnas = new ArrayList<>();
         List<Supplier<Object>> valores = new ArrayList<>();
+        List<Ventana> conVentana = new ArrayList<>();
+        ventanas = conVentana;
 
         proyectar(select.columnas(), ambito, contexto, columnas, valores);
 
@@ -773,6 +1006,11 @@ public class Interprete {
 
         ambito.agrupadas = null;
         agrupacion = null;
+        ventanas = null;
+
+        if (select.espera() != null) {
+            abrir(select.tablas().get(0).nombre(), Privilege.UPDATE, contexto);
+        }
 
         Ambito.Fuente fuenteOrden = null;
         List<Integer> columnasOrden = agrupada ? List.of() : columnasOrden(select, ambito);
@@ -791,6 +1029,10 @@ public class Interprete {
 
         if (agrupada) {
             explicacion.add("agrupar en memoria");
+        }
+
+        if (!conVentana.isEmpty()) {
+            explicacion.add("calcular ventanas en memoria");
         }
 
         if (select.distinto()) {
@@ -818,12 +1060,41 @@ public class Interprete {
                 return;
             }
 
-            Entrega entrega = new Entrega(destino, ordenar ? select.orden() : List.of(), saltar, maximo);
+            // Con FOR UPDATE, solo se bloquean las filas que salen
+            Map<Row, StorageEngine.Ubicacion> lugares = new IdentityHashMap<>();
+            Predicate<Row> salida = select.espera() == null ? destino : fila -> {
+                bloquear(lugares.get(fila), select.espera());
+                return destino.test(fila);
+            };
+
+            Entrega entrega = new Entrega(salida, ordenar ? select.orden() : List.of(), saltar, maximo);
             Set<List<Object>> distintas = new HashSet<>();
 
-            BooleanSupplier resolver = () -> {
+            BooleanSupplier entregar = () -> {
+
                 Row fila = new Row(calcular(valores));
+
+                if (select.espera() != null) {
+
+                    StorageEngine.Ubicacion lugar = ambito.fuentes.get(0).ubicacion;
+
+                    if (select.espera() == Select.Espera.SALTAR && !storage.estaLibre(lugar)) {
+                        return true;
+                    }
+
+                    lugares.put(fila, lugar);
+                }
+
                 return select.distinto() && !distintas.add(llaves(fila)) || entrega.agregar(fila, claves);
+            };
+
+            List<Visitada> visitadas = new ArrayList<>();
+
+            BooleanSupplier resolver = conVentana.isEmpty() ? entregar : () -> {
+                conVentana.forEach(Ventana::anotar);
+                visitadas.add(new Visitada(
+                        ambito.fuentes.stream().map(f -> f.fila).toList(), acumuladores.stream().map(a -> a.actual).toList()));
+                return true;
             };
 
             Map<List<Object>, Grupo> grupos = new LinkedHashMap<>();
@@ -835,7 +1106,7 @@ public class Interprete {
 
                 Grupo actual = grupos.computeIfAbsent(llave, k -> new Grupo(
                         ambito.fuentes.stream().map(f -> f.fila).toList(),
-                        acumuladores.stream().map(a -> new Estado(a.distinto)).toList()
+                        acumuladores.stream().map(a -> a.nuevo()).toList()
                 ));
 
                 for (int k = 0; k < acumuladores.size(); k++) {
@@ -853,7 +1124,7 @@ public class Interprete {
             // Sin GROUP BY siempre hay un grupo, aunque no haya filas: COUNT(*) da 0
             if (agrupada && select.grupo().isEmpty() && grupos.isEmpty()) {
                 grupos.put(List.of(), new Grupo(
-                        List.of(), acumuladores.stream().map(a -> new Estado(a.distinto)).toList()
+                        List.of(), acumuladores.stream().map(a -> a.nuevo()).toList()
                 ));
             }
 
@@ -872,8 +1143,206 @@ public class Interprete {
                 }
             }
 
+            conVentana.forEach(Ventana::terminar);
+
+            for (int i = 0; i < visitadas.size(); i++) {
+
+                comprobarTiempo();
+
+                for (int k = 0; k < visitadas.get(i).filas().size(); k++) {
+                    ambito.fuentes.get(k).fila = visitadas.get(i).filas().get(k);
+                }
+
+                for (int k = 0; k < acumuladores.size(); k++) {
+                    acumuladores.get(k).actual = visitadas.get(i).estados().get(k);
+                }
+
+                int fila = i;
+                conVentana.forEach(v -> v.actual = fila);
+
+                if (!entregar.getAsBoolean()) {
+                    return;
+                }
+            }
+
             entrega.terminar();
         }, explicacion);
+    }
+
+    private void bloquear(StorageEngine.Ubicacion fila, Select.Espera espera) {
+        if (espera == Select.Espera.FALLAR && !storage.estaLibre(fila)) {
+            throw new IllegalStateException("La fila está bloqueada por otra transacción");
+        }
+        storage.bloquear(List.of(fila));
+    }
+
+    // Una consulta en el FROM. Las que no son LATERAL no ven las demás tablas
+    private Planificador.Tabla derivada(Select.Tabla tabla, Ambito ambito, Ambito exterior, Contexto contexto) {
+
+        Select.Derivada derivada = tabla.derivada();
+        Set<Ambito.Fuente> depende = Set.of();
+        Consulta consulta;
+
+        if (derivada.compartida) {
+
+            consulta = vista(derivada, contexto);
+
+            // Cambia en cada paso: nada de lo que la rodea se puede calcular una sola vez
+            if (!(consulta.recorrido() instanceof Repetible)) {
+                ambito.correlacionado = true;
+                for (Ambito fuera = exterior; fuera != null; fuera = fuera.padre) {
+                    fuera.correlacionado = true;
+                }
+            }
+
+        } else if (derivada.lateral) {
+            ambito.usadas = new HashSet<>();
+            consulta = compilarSubconsulta(derivada.select, ambito, contexto, false);
+            depende = ambito.usadas;
+            ambito.usadas = null;
+        } else {
+            consulta = compilarSubconsulta(derivada.select, exterior, contexto, false);
+        }
+
+        Ambito.Fuente fuente = new Ambito.Fuente(
+                tabla.alias() == null ? tabla.nombre() : tabla.alias(), renombrar(consulta.columnas(), derivada));
+
+        ambito.agregar(fuente);
+
+        return new Planificador.Tabla(
+                fuente, null, tabla.externa(), tabla.conserva(), filtros(tabla.on(), ambito, contexto),
+                new Planificador.Derivada(consulta::filas, depende, consulta.recorrido() instanceof Repetible));
+    }
+
+    // Lo que no se nombra conserva su nombre. Sin DEFAULT ni nada más que fuera de la tabla original
+    private static List<Column> renombrar(List<Column> columnas, Select.Derivada derivada) {
+
+        if (derivada.columnas.size() > columnas.size()) {
+            throw new IllegalArgumentException(derivada.nombre + " tiene " + columnas.size()
+                    + " columnas y se indicaron " + derivada.columnas.size() + " nombres");
+        }
+
+        List<Column> nuevas = new ArrayList<>();
+
+        for (int k = 0; k < columnas.size(); k++) {
+            nuevas.add(new Column(k < derivada.columnas.size() ? derivada.columnas.get(k) : columnas.get(k).getNombre(),
+                    columnas.get(k).getTipo()));
+        }
+
+        return nuevas;
+    }
+
+    // Una tabla de WITH. Se compila una vez por instrucción y sus filas se calculan la primera vez que hacen falta.
+    // shortcut: dentro de una subconsulta no ve las columnas de fuera, usar LATERAL para eso
+    private Consulta vista(Select.Derivada derivada, Contexto contexto) {
+
+        Consulta conocida = vistas.get(derivada);
+
+        if (conocida != null) {
+            return conocida;
+        }
+
+        if (vistas.containsKey(derivada)) {
+            throw new IllegalArgumentException(derivada.nombre
+                    + " se usa a sí misma: necesita (SELECT inicial UNION [ALL] SELECT ... FROM " + derivada.nombre + ")");
+        }
+
+        vistas.put(derivada, null);
+
+        Consulta consulta = derivada.recursiva ? compilarRecursiva(derivada, contexto)
+                : compilarSubconsulta(derivada.select, contexto.ambito(), contexto, false);
+
+        vistas.put(derivada, consulta);
+
+        return consulta;
+    }
+
+    // El primer SELECT da las filas iniciales. Los demás se repiten, viendo cada vez solo las filas nuevas
+    private Consulta compilarRecursiva(Select.Derivada derivada, Contexto contexto) {
+
+        Select select = derivada.select;
+
+        if (select.uniones().size() < 2 || !select.orden().isEmpty() || select.limite() != null || select.desplazamiento() != null) {
+            throw new IllegalArgumentException(derivada.nombre
+                    + " es recursiva: necesita SELECT ... UNION [ALL] SELECT ..., sin ORDER BY ni LIMIT");
+        }
+
+        boolean todas = select.uniones().stream().skip(1).allMatch(Select.Union::todas);
+
+        Consulta inicial = compilar(select.uniones().get(0).select(), contexto.ambito(), contexto);
+        List<Column> columnas = renombrar(inicial.columnas(), derivada);
+
+        // No es Repetible: cambia en cada paso
+        vistas.put(derivada, new Consulta(columnas, destino -> pasos.get(derivada).stream().allMatch(destino), List.of()));
+
+        List<Consulta> siguientes = new ArrayList<>();
+
+        for (Select.Union union : select.uniones().subList(1, select.uniones().size())) {
+
+            Ambito puente = new Ambito(contexto.ambito());
+            Consulta parte = compilar(union.select(), puente, contexto);
+
+            if (!puente.correlacionado) {
+                throw new IllegalArgumentException("En " + derivada.nombre + ", todos los SELECT menos el primero deben usarla");
+            }
+
+            if (parte.columnas().size() != columnas.size()) {
+                throw new IllegalArgumentException("Los SELECT de un UNION deben tener el mismo número de columnas");
+            }
+
+            for (int k = 0; k < columnas.size(); k++) {
+                tipoComun(Arrays.asList(columnas.get(k).getTipo(), esNull(union.select(), k) ? null
+                        : parte.columnas().get(k).getTipo()), "UNION");
+            }
+
+            siguientes.add(parte);
+        }
+
+        return repetible(new Consulta(columnas, destino -> {
+
+            List<Row> resultado = new ArrayList<>();
+            Set<List<Object>> distintas = new HashSet<>();
+            List<Row> nuevas = new ArrayList<>();
+
+            Predicate<Row> agregar = original -> {
+
+                comprobarTiempo();
+
+                List<Object> valores = new ArrayList<>(original.getValores());
+
+                for (int k = 0; k < valores.size(); k++) {
+                    if (Tipos.esNumerico(columnas.get(k).getTipo())) {
+                        valores.set(k, Tipos.convertir(valores.get(k), columnas.get(k).getTipo(), zona));
+                    }
+                }
+
+                Row fila = new Row(valores);
+
+                if (todas || distintas.add(llaves(fila))) {
+                    nuevas.add(fila);
+                }
+
+                if (resultado.size() + nuevas.size() > MAX_RECURSIVAS) {
+                    throw new IllegalArgumentException(derivada.nombre + " supera " + MAX_RECURSIVAS
+                            + " filas: comprueba que la recursión termina");
+                }
+
+                return true;
+            };
+
+            inicial.recorrido().accept(agregar);
+
+            while (!nuevas.isEmpty()) {
+                resultado.addAll(nuevas);
+                pasos.put(derivada, List.copyOf(nuevas));
+                nuevas.clear();
+                siguientes.forEach(parte -> parte.recorrido().accept(agregar));
+            }
+
+            pasos.remove(derivada);
+            resultado.stream().allMatch(destino);
+
+        }, inicial.plan()));
     }
 
     // Si basta con leer un índice en su orden: columnas de una sola tabla, en ascendente y de un tipo
@@ -906,11 +1375,12 @@ public class Interprete {
 
     private Supplier<Object> limite(String nombre, Expression expresion, Ambito ambito, Contexto contexto) {
 
-        if (expresion == null) {
+        // Como en PostgreSQL, un parámetro NULL es no tener límite
+        if (expresion == null || expresion instanceof Expression.Literal l && l.parametro() && l.valor() == null) {
             return null;
         }
 
-        Supplier<Object> valor = compilar(expresion, ambito, contexto).valor();
+        Supplier<Object> valor = deducir(compilar(expresion, ambito, contexto), expresion, "INT").valor();
 
         return () -> {
 
@@ -950,6 +1420,7 @@ public class Interprete {
                 }
 
                 nivel.fuente().fila = ubicacion.fila().getValores();
+                nivel.fuente().ubicacion = ubicacion;
 
                 if (cumplen(nivel.despues()) && !combinar(i + 1, niveles, usadas, visitar)) {
                     return;
@@ -983,6 +1454,7 @@ public class Interprete {
 
             comprobarTiempo();
             nivel.fuente().fila = ubicacion.fila().getValores();
+            nivel.fuente().ubicacion = ubicacion;
 
             if (!cumplen(nivel.on())) {
                 continue;
@@ -1168,6 +1640,9 @@ public class Interprete {
     private static boolean tieneAgregado(Expression expresion) {
         return switch (expresion) {
             case Expression.Agregado agregado -> true;
+            case Expression.Ventana v -> v.particion().stream().anyMatch(Interprete::tieneAgregado)
+                    || v.orden().stream().anyMatch(o -> tieneAgregado(o.expresion()))
+                    || argumentos(v.funcion()).stream().anyMatch(Interprete::tieneAgregado);
             case Expression.Binaria b -> tieneAgregado(b.izquierda()) || tieneAgregado(b.derecha());
             case Expression.Negacion negacion -> tieneAgregado(negacion.expresion());
             case Expression.EsNulo esNulo -> tieneAgregado(esNulo.expresion());
@@ -1180,6 +1655,11 @@ public class Interprete {
                     || c.ramas().stream().anyMatch(r -> tieneAgregado(r.cuando()) || tieneAgregado(r.entonces()));
             default -> false;
         };
+    }
+
+    private static List<Expression> argumentos(Expression funcion) {
+        return funcion instanceof Expression.Llamada llamada ? llamada.argumentos()
+                : funcion instanceof Expression.Agregado a && a.argumento() != null ? List.of(a.argumento()) : List.of();
     }
 
     private static List<Object> calcular(List<Supplier<Object>> expresiones) {
@@ -1203,6 +1683,7 @@ public class Interprete {
             case Expression.Nombre nombre -> nombre.nombre();
             case Expression.Llamada llamada -> llamada.nombre();
             case Expression.Agregado agregado -> agregado.funcion().toLowerCase(Locale.ROOT);
+            case Expression.Ventana ventana -> nombreVisible(new Select.Columna(ventana.funcion(), null)).toLowerCase(Locale.ROOT);
             default -> "expresion";
         };
     }
@@ -1262,7 +1743,7 @@ public class Interprete {
         List<List<Object>> nuevas = new ArrayList<>();
 
         // Todas las filas antes de insertar la primera: pueden salir de la misma tabla
-        for (List<Object> valores : valores(insert, contexto)) {
+        for (List<Object> valores : valores(insert, schema, contexto)) {
 
             comprobarTiempo();
 
@@ -1277,24 +1758,172 @@ public class Interprete {
         }
 
         Consumer<List<Object>> checks = checks(schema);
+        Conflictos conflictos = insert.getConflicto() == null ? null : conflictos(insert, schema, contexto);
+        List<List<Object>> guardadas = new ArrayList<>();
 
         bloquear(schema, () -> {
 
+            List<List<Object>> insertadas = new ArrayList<>();
+
             for (List<Object> nueva : nuevas) {
+
                 comprobarTiempo();
                 disparar(true, Privilege.INSERT, schema, null, nueva, contexto);
                 checks.accept(nueva);
-                storage.insertar(schema, nueva);
+
+                if (conflictos != null && conflictos.resolver() != null) {
+                    conflictos.comprobarRepetida(nueva);
+                }
+
+                StorageEngine.Ubicacion otra = conflictos == null ? null : conflictos.buscar(nueva);
+
+                if (otra == null) {
+                    storage.insertar(schema, nueva);
+                    insertadas.add(nueva);
+                    guardadas.add(nueva);
+                } else if (conflictos.resolver() != null) {
+                    List<Object> cambiada = conflictos.resolver().apply(otra, nueva);
+                    if (cambiada != null) {
+                        guardadas.add(cambiada);
+                    }
+                }
             }
 
-            comprobarForaneas(schema, nuevas);
-            nuevas.forEach(nueva -> disparar(false, Privilege.INSERT, schema, null, nueva, contexto));
+            comprobarForaneas(schema, insertadas);
+            insertadas.forEach(nueva -> disparar(false, Privilege.INSERT, schema, null, nueva, contexto));
         });
 
-        return nuevas;
+        return guardadas;
     }
 
-    private List<List<Object>> valores(Insert insert, Contexto contexto) {
+    // indices: las claves que se miran. resolver cambia la fila que ya estaba y la devuelve, o null si no cumple
+    // el WHERE; es null con DO NOTHING
+    private record Conflictos(
+            TableSchema schema, StorageEngine storage, List<Index> indices, Set<List<Object>> tocadas,
+            BiFunction<StorageEngine.Ubicacion, List<Object>, List<Object>> resolver
+    ) {
+        // La segunda pisaría en silencio lo que hizo la primera
+        void comprobarRepetida(List<Object> nueva) {
+
+            List<Object> clave = new ArrayList<>(indices.get(0).clave(nueva));
+
+            if (!clave.contains(null)) {
+                clave.replaceAll(Tipos::llave);
+                if (!tocadas.add(clave)) {
+                    throw new IllegalArgumentException("ON CONFLICT DO UPDATE no puede cambiar dos veces la misma fila");
+                }
+            }
+        }
+
+        // La fila que ya tiene alguna de las claves de la nueva, o null
+        StorageEngine.Ubicacion buscar(List<Object> nueva) {
+
+            for (Index indice : indices) {
+
+                List<Object> clave = indice.clave(nueva);
+
+                if (!clave.contains(null)) {
+                    for (StorageEngine.Ubicacion otra : storage.buscar(schema, indice, clave)) {
+                        return otra;
+                    }
+                }
+            }
+
+            return null;
+        }
+    }
+
+    private Conflictos conflictos(Insert insert, TableSchema schema, Contexto contexto) {
+
+        Insert.Conflicto conflicto = insert.getConflicto();
+        Set<Integer> columnas = new HashSet<>(conflicto.columnas().stream().map(schema::indiceColumna).toList());
+
+        List<Index> indices = schema.getIndices().stream().filter(Index::unico)
+                .filter(i -> columnas.isEmpty() || i.ruta() == null && columnas.equals(new HashSet<>(i.columnas()))).toList();
+
+        if (indices.isEmpty() && !columnas.isEmpty()) {
+            throw new IllegalArgumentException("ON CONFLICT necesita una clave primaria o única con esas columnas: "
+                    + String.join(", ", conflicto.columnas()));
+        }
+
+        if (conflicto.asignaciones() == null) {
+            return new Conflictos(schema, storage, indices, Set.of(), null);
+        }
+
+        abrir(insert.getTableName(), Privilege.UPDATE, contexto);
+        abrir(insert.getTableName(), Privilege.SELECT, contexto);
+
+        Ambito ambito = new Ambito(contexto.ambito());
+        Ambito.Fuente actual = new Ambito.Fuente(insert.getTableName(), schema.getColumnas());
+        Ambito.Fuente excluida = new Ambito.Fuente("EXCLUDED", schema.getColumnas());
+        ambito.agregar(actual);
+        ambito.agregar(excluida);
+
+        Map<Integer, Supplier<Object>> cambios = cambios(conflicto.asignaciones(), schema, ambito, contexto);
+        Supplier<Object> where = condicion(conflicto.where(), ambito, contexto);
+        Consumer<List<Object>> checks = checks(schema);
+
+        return new Conflictos(schema, storage, indices, new HashSet<>(), (otra, nueva) -> {
+
+            actual.fila = otra.fila().getValores();
+            excluida.fila = nueva;
+
+            if (where.get() != Boolean.TRUE) {
+                return null;
+            }
+
+            List<Object> cambiada = new ArrayList<>(actual.fila);
+            cambios.forEach((k, valor) -> cambiada.set(k, valor.get()));
+
+            disparar(true, Privilege.UPDATE, schema, otra.fila().getValores(), cambiada, contexto);
+            checks.accept(cambiada);
+            storage.actualizar(schema, List.of(otra), List.of(cambiada));
+            comprobarForaneas(schema, List.of(cambiada));
+            alQuitar(schema, List.of(otra), false, contexto);
+            disparar(false, Privilege.UPDATE, schema, otra.fila().getValores(), cambiada, contexto);
+
+            return cambiada;
+        });
+    }
+
+    private Map<Integer, Supplier<Object>> cambios(
+            Map<String, Expression> asignaciones, TableSchema schema, Ambito ambito, Contexto contexto
+    ) {
+
+        Map<Integer, Supplier<Object>> cambios = new TreeMap<>();
+
+        asignaciones.forEach((columna, expresion) -> {
+            int k = schema.indiceColumna(columna);
+            Column destino = schema.getColumnas().get(k);
+            Compilada compilada = deducir(compilar(expresion, ambito, contexto), expresion, destino.getTipo());
+            comprobarTipo(destino, compilada.tipo());
+            cambios.put(k, () -> asignable(destino, compilada.valor().get()));
+        });
+
+        return cambios;
+    }
+
+    // null si sobran valores: fallará al repartirlos
+    private static Column columnaDe(Insert insert, TableSchema schema, int k) {
+
+        if (insert.getColumnas().isEmpty()) {
+            return k < schema.getColumnas().size() ? schema.getColumnas().get(k) : null;
+        }
+
+        return k < insert.getColumnas().size()
+                ? schema.getColumnas().get(schema.indiceColumna(insert.getColumnas().get(k))) : null;
+    }
+
+    private Supplier<Object> valor(Expression expresion, TableSchema schema, Column destino, Ambito ambito, Contexto contexto) {
+
+        if (expresion == Insert.POR_DEFECTO && destino != null) {
+            return destino.getDefecto() == null ? () -> null : defecto(schema, destino).valor();
+        }
+
+        return deducir(compilar(expresion, ambito, contexto), expresion, destino == null ? null : destino.getTipo()).valor();
+    }
+
+    private List<List<Object>> valores(Insert insert, TableSchema schema, Contexto contexto) {
 
         if (insert.getSelect() != null) {
             return compilar(insert.getSelect(), contexto.ambito(), contexto).filas().stream().map(Row::getValores).toList();
@@ -1303,7 +1932,16 @@ public class Interprete {
         Ambito ambito = new Ambito(contexto.ambito());
 
         return insert.getValores().stream()
-                .map(fila -> calcular(fila.stream().map(v -> compilar(v, ambito, contexto).valor()).toList()))
+                .map(fila -> {
+
+                    List<Supplier<Object>> expresiones = new ArrayList<>();
+
+                    for (int k = 0; k < fila.size(); k++) {
+                        expresiones.add(valor(fila.get(k), schema, columnaDe(insert, schema, k), ambito, contexto));
+                    }
+
+                    return calcular(expresiones);
+                })
                 .toList();
     }
 
@@ -1390,7 +2028,7 @@ public class Interprete {
                     && caso.ramas().stream().allMatch(r -> esDeLaFila(r.cuando()) && esDeLaFila(r.entonces()))
                     && (caso.sino() == null || esDeLaFila(caso.sino()));
             case Expression.Llamada llamada -> Funciones.existe(llamada.nombre())
-                    && !llamada.nombre().equalsIgnoreCase("NEXTVAL")
+                    && !Funciones.tieneEfectos(llamada.nombre())
                     && llamada.argumentos().stream().allMatch(Interprete::esDeLaFila);
             default -> esConstante(expresion);
         };
@@ -1462,24 +2100,19 @@ public class Interprete {
         return fila;
     }
 
-    // Devuelve las filas tal como quedaron
-    // shortcut: con LIMIT bloquea todas las que cumplen el WHERE, limitarlo si alguna vez estorba
-    private void bloquearFilas(Select select, Contexto contexto) {
+    // Con varias tablas se bloquean antes; con una, según salen
+    private Select paraCambiar(Select select, Contexto contexto) {
 
-        if (select.tablas().size() > 1) {
-            select.tablas().forEach(tabla -> bloquearUnidas(select, tabla, contexto));
-            return;
+        if (select.tablas().size() == 1) {
+            return select;
         }
 
-        Select.Tabla tabla = select.tablas().get(0);
-        TableSchema schema = abrir(tabla.nombre(), Privilege.UPDATE, contexto);
-        abrir(tabla.nombre(), Privilege.SELECT, contexto);
+        bloquearFilas(select, contexto);
+        return select.con((Select.Espera) null);
+    }
 
-        Ambito ambito = new Ambito(contexto.ambito());
-        Ambito.Fuente fuente = new Ambito.Fuente(tabla.alias() == null ? tabla.nombre() : tabla.alias(), schema.getColumnas());
-        ambito.agregar(fuente);
-
-        storage.bloquear(buscar(schema, fuente, select.where(), ambito, contexto));
+    private void bloquearFilas(Select select, Contexto contexto) {
+        select.tablas().forEach(tabla -> bloquearUnidas(select, tabla, contexto));
     }
 
     // Las filas de una de las tablas de un JOIN. La consulta da sus claves, y con ellas se encuentran
@@ -1516,15 +2149,7 @@ public class Interprete {
         Ambito.Fuente fuente = new Ambito.Fuente(update.getTableName(), schema.getColumnas());
         ambito.agregar(fuente);
 
-        Map<Integer, Supplier<Object>> cambios = new TreeMap<>();
-
-        update.getAsignaciones().forEach((columna, expresion) -> {
-            int k = schema.indiceColumna(columna);
-            Compilada compilada = compilar(expresion, ambito, contexto);
-            Column destino = schema.getColumnas().get(k);
-            comprobarTipo(destino, compilada.tipo());
-            cambios.put(k, () -> asignable(destino, compilada.valor().get()));
-        });
+        Map<Integer, Supplier<Object>> cambios = cambios(update.getAsignaciones(), schema, ambito, contexto);
 
         // Calcular todas las filas antes de modificar la primera
         List<StorageEngine.Ubicacion> encontradas = buscar(schema, fuente, update.getWhere(), ambito, contexto);
@@ -1768,7 +2393,7 @@ public class Interprete {
             case Expression.Entre e -> dependeSoloDeLaFila(e.expresion()) && dependeSoloDeLaFila(e.desde())
                     && dependeSoloDeLaFila(e.hasta());
             case Expression.Llamada llamada -> Funciones.existe(llamada.nombre())
-                    && !llamada.nombre().equalsIgnoreCase("NEXTVAL")
+                    && !Funciones.tieneEfectos(llamada.nombre())
                     && llamada.argumentos().stream().allMatch(Interprete::dependeSoloDeLaFila);
             default -> false;
         };
@@ -2272,21 +2897,14 @@ public class Interprete {
                         ? new Compilada("INT", () -> 1)
                         : sinAgrupar(agregado.argumento(), ambito, contexto);
 
-                boolean numerica = agregado.funcion().equals("SUM") || agregado.funcion().equals("AVG");
-
-                if (numerica && argumento.tipo() != null && !Tipos.esNumerico(argumento.tipo())) {
-                    throw new IllegalArgumentException(agregado.funcion() + " necesita valores numéricos");
-                }
-
-                Acumulador acumulador = new Acumulador(agregado.distinto(), argumento.valor());
+                Acumulador acumulador = acumulador(agregado, argumento, ambito, contexto);
                 agrupacion.acumuladores().add(acumulador);
 
                 yield new Compilada(
-                        agregado.funcion().equals("COUNT") || numerica && argumento.tipo() == null
-                                ? "INT" : numerica && "BIGINT".equals(argumento.tipo()) ? "DECIMAL" : argumento.tipo(),
-                        () -> acumulador.actual.resultado(agregado.funcion())
-                );
+                        tipoAgregado(agregado, argumento.tipo()), () -> acumulador.actual.resultado(agregado.funcion()));
             }
+
+            case Expression.Ventana ventana -> compilarVentana(ventana, ambito, contexto);
 
             case Expression.Entre entre -> {
 
@@ -2383,6 +3001,156 @@ public class Interprete {
                 yield new Compilada("BOOL", () -> contiene(conjunto.get(), valor.get()));
             }
         };
+    }
+
+    private static String tipoAgregado(Expression.Agregado agregado, String argumento) {
+
+        boolean numerica = agregado.funcion().equals("SUM") || agregado.funcion().equals("AVG");
+
+        if (numerica && argumento != null && !Tipos.esNumerico(argumento)) {
+            throw new IllegalArgumentException(agregado.funcion() + " necesita valores numéricos");
+        }
+
+        if (agregado.funcion().equals("STRING_AGG")) {
+            return "TEXT";
+        }
+
+        return agregado.funcion().equals("COUNT") || numerica && argumento == null
+                ? "INT" : numerica && "BIGINT".equals(argumento) ? "DECIMAL" : argumento;
+    }
+
+    // El separador y el orden de STRING_AGG también se calculan fila a fila
+    private Acumulador acumulador(Expression.Agregado agregado, Compilada argumento, Ambito ambito, Contexto contexto) {
+
+        if (!agregado.funcion().equals("STRING_AGG")) {
+            return new Acumulador(agregado.distinto(), argumento.valor(), null);
+        }
+
+        Compilada separador = sinAgrupar(agregado.separador(), ambito, contexto);
+
+        if (argumento.tipo() != null && !argumento.tipo().equals("TEXT")
+                || separador.tipo() != null && !separador.tipo().equals("TEXT")) {
+            throw new IllegalArgumentException("STRING_AGG necesita textos: usa CAST(valor AS TEXT)");
+        }
+
+        List<Supplier<Object>> claves = agregado.orden().stream()
+                .map(o -> sinAgrupar(o.expresion(), ambito, contexto).valor()).toList();
+
+        return new Acumulador(agregado.distinto(), () -> argumento.valor().get() instanceof String texto
+                ? new Fragmento(texto, (String) separador.valor().get(), calcular(claves)) : null,
+                agregado.orden().isEmpty() ? null : comparador(agregado.orden()));
+    }
+
+    private Compilada compilarVentana(Expression.Ventana ventana, Ambito ambito, Contexto contexto) {
+
+        List<Ventana> destino = ventanas;
+
+        if (destino == null) {
+            throw new IllegalArgumentException("OVER solo se puede usar en las columnas de un SELECT y en su ORDER BY");
+        }
+
+        // Dentro de una no cabe otra
+        ventanas = null;
+
+        List<Supplier<Object>> particion = ventana.particion().stream().map(e -> compilar(e, ambito, contexto).valor()).toList();
+        List<Supplier<Object>> claves = ventana.orden().stream().map(o -> compilar(o.expresion(), ambito, contexto).valor()).toList();
+        List<Compilada> argumentos = argumentos(ventana.funcion()).stream().map(e -> compilar(e, ambito, contexto)).toList();
+
+        String tipo;
+        List<Supplier<Object>> valores = argumentos.stream().map(Compilada::valor).toList();
+        BiConsumer<Ventana, List<Integer>> calculo;
+
+        if (ventana.funcion() instanceof Expression.Agregado agregado) {
+
+            Compilada argumento = argumentos.isEmpty() ? new Compilada("INT", () -> 1) : argumentos.get(0);
+            Acumulador acumulador = acumulador(agregado, argumento, ambito, contexto);
+
+            tipo = tipoAgregado(agregado, argumento.tipo());
+            valores = List.of(acumulador.argumento);
+
+            // Con ORDER BY, hasta la fila actual y las que empatan con ella; sin él empatan todas
+            calculo = (v, filas) -> {
+
+                Estado estado = acumulador.nuevo();
+
+                for (int desde = 0, hasta; desde < filas.size(); desde = hasta) {
+
+                    for (hasta = desde; hasta < filas.size() && v.empatan(filas.get(desde), filas.get(hasta)); hasta++) {
+                        estado.agregar(v.valores.get(filas.get(hasta)).get(0));
+                    }
+
+                    Object resultado = estado.resultado(agregado.funcion());
+                    filas.subList(desde, hasta).forEach(f -> v.resultados[f] = resultado);
+                }
+            };
+
+        } else {
+
+            String nombre = ((Expression.Llamada) ventana.funcion()).nombre().toUpperCase(Locale.ROOT);
+            int cantidad = argumentos.size();
+
+            boolean correcta = switch (nombre) {
+                case "ROW_NUMBER", "RANK", "DENSE_RANK" -> cantidad == 0;
+                case "FIRST_VALUE", "LAST_VALUE" -> cantidad == 1;
+                case "LAG", "LEAD" -> cantidad >= 1 && cantidad <= 3
+                        && (cantidad == 1 || "INT".equals(argumentos.get(1).tipo()));
+                default -> throw new IllegalArgumentException(nombre + " no se puede usar con OVER");
+            };
+
+            if (!correcta) {
+                throw new IllegalArgumentException("Argumentos no válidos para " + nombre);
+            }
+
+            if (cantidad == 3) {
+                comprobarComparables(argumentos.get(0).tipo(), argumentos.get(2).tipo());
+            }
+
+            tipo = cantidad == 0 ? "INT" : argumentos.get(0).tipo();
+
+            calculo = (v, filas) -> {
+
+                int puesto = 0;
+                int distintos = 0;
+
+                for (int i = 0; i < filas.size(); i++) {
+
+                    int fila = filas.get(i);
+                    List<Object> propios = v.valores.get(fila);
+
+                    if (i == 0 || !v.empatan(filas.get(i - 1), fila)) {
+                        puesto = i + 1;
+                        distintos++;
+                    }
+
+                    v.resultados[fila] = switch (nombre) {
+                        case "ROW_NUMBER" -> i + 1;
+                        case "RANK" -> puesto;
+                        case "DENSE_RANK" -> distintos;
+                        case "FIRST_VALUE" -> v.valores.get(filas.get(0)).get(0);
+                        case "LAST_VALUE" -> {
+                            int ultima = i;
+                            while (ultima + 1 < filas.size() && v.empatan(fila, filas.get(ultima + 1))) {
+                                ultima++;
+                            }
+                            yield v.valores.get(filas.get(ultima)).get(0);
+                        }
+                        default -> {
+                            Object salto = propios.size() < 2 ? (Object) 1 : propios.get(1);
+                            long otra = salto == null ? -1 : i + (nombre.equals("LAG") ? -1L : 1L) * (Integer) salto;
+                            yield salto == null ? null
+                                    : otra >= 0 && otra < filas.size() ? v.valores.get(filas.get((int) otra)).get(0)
+                                    : propios.size() == 3 ? propios.get(2) : null;
+                        }
+                    };
+                }
+            };
+        }
+
+        Ventana nueva = new Ventana(particion, claves, comparador(ventana.orden()), valores, calculo);
+        destino.add(nueva);
+        ventanas = destino;
+
+        return new Compilada(tipo, () -> nueva.resultados[nueva.actual]);
     }
 
     // Calcula cada argumento una vez como mucho, y COALESCE para en el primero que no es NULL
@@ -2530,6 +3298,10 @@ public class Interprete {
             return consulta;
         }
 
+        return repetible(consulta);
+    }
+
+    private static Consulta repetible(Consulta consulta) {
         return new Consulta(consulta.columnas(), new Repetible() {
 
             private List<Row> filas;
@@ -2570,12 +3342,23 @@ public class Interprete {
                 return compilarNulos(llamada, ambito, contexto);
             }
 
-            List<Compilada> partes = llamada.argumentos().stream().map(a -> compilar(a, ambito, contexto)).toList();
+            List<Compilada> partes = new ArrayList<>();
+
+            for (Expression argumento : llamada.argumentos()) {
+                partes.add(deducir(compilar(argumento, ambito, contexto), argumento,
+                        Funciones.tipoArgumento(llamada.nombre(), partes.size())));
+            }
+
             List<Supplier<Object>> valores = partes.stream().map(Compilada::valor).toList();
 
             // List.of no admite el tipo desconocido de un NULL
             List<String> tipos = new ArrayList<>();
             partes.forEach(p -> tipos.add(p.tipo()));
+
+            if (llamada.nombre().toUpperCase(Locale.ROOT).startsWith("PG_")) {
+                return new Compilada(Funciones.comprobar(llamada.nombre(), tipos),
+                        () -> candado(llamada.nombre().toUpperCase(Locale.ROOT), valores.get(0).get()));
+            }
 
             if (llamada.nombre().equalsIgnoreCase("NEXTVAL")) {
                 return new Compilada(Funciones.comprobar(llamada.nombre(), tipos),
@@ -2595,10 +3378,33 @@ public class Interprete {
         List<Supplier<Object>> argumentos = new ArrayList<>();
 
         for (Expression argumento : llamada.argumentos()) {
-            argumentos.add(compilar(argumento, ambito, contexto).valor());
+            argumentos.add(deducir(compilar(argumento, ambito, contexto), argumento, argumentos.size() < rutina.parametros().size()
+                    ? rutina.parametros().get(argumentos.size()).getTipo() : null).valor());
         }
 
         return new Compilada(Tipos.base(rutina.tipoRetorno()), () -> invocar(rutina, calcular(argumentos), contexto).valor());
+    }
+
+    // pg_advisory_lock y las demás: candados con número, que las aplicaciones usan para no pisarse
+    private Object candado(String funcion, Object clave) {
+
+        if (clave == null) {
+            return null;
+        }
+
+        if (candados == null) {
+            throw new IllegalArgumentException(funcion + " se debe llamar directamente, no dentro de una función");
+        }
+
+        long numero = ((Number) clave).longValue();
+
+        if (funcion.equals("PG_ADVISORY_UNLOCK")) {
+            return candados.soltar(numero);
+        }
+
+        boolean tomado = candados.tomar(numero, funcion.contains("XACT"), !funcion.contains("TRY"));
+
+        return funcion.contains("TRY") ? (Object) tomado : null;
     }
 
     private Object siguiente(String secuencia, Contexto contexto) {
@@ -2622,11 +3428,17 @@ public class Interprete {
         return secuenciaAparte == null ? secuencias.siguiente(secuencia) : secuenciaAparte.applyAsLong(secuencia);
     }
 
+    // Un parámetro toma el tipo de lo que tiene al lado. null si no se sabe cuál es
+    private Compilada deducir(Compilada compilada, Expression expresion, String tipo) {
+        return expresion instanceof Expression.Literal literal && literal.parametro() ? adaptar(compilada, literal, tipo) : compilada;
+    }
+
     // Un texto escrito en la consulta se convierte al tipo con el que se compara: fecha > '2026-01-31'
     private Compilada adaptar(Compilada compilada, Expression expresion, String tipo) {
 
-        if (tipo == null || Tipos.esNumerico(tipo) && !tipo.equals("DECIMAL") || tipo.equals("TEXT")
-                || !(expresion instanceof Expression.Literal literal) || !(literal.valor() instanceof String)) {
+        if (tipo == null || tipo.equals("TEXT")
+                || !(expresion instanceof Expression.Literal literal) || !(literal.valor() instanceof String)
+                || Tipos.esNumerico(tipo) && !tipo.equals("DECIMAL") && !literal.parametro()) {
             return compilada;
         }
 
@@ -2650,6 +3462,15 @@ public class Interprete {
     private Compilada compilarBinaria(
             String operador, Expression a1, Compilada izquierda, Expression b1, Compilada derecha
     ) {
+
+        // A una fecha se le suman días
+        return "+-*/".contains(operador)
+                ? operar(operador, a1, deducir(izquierda, a1, derecha.tipo()),
+                        b1, deducir(derecha, b1, "DATE".equals(izquierda.tipo()) ? "INT" : izquierda.tipo()))
+                : operar(operador, a1, izquierda, b1, derecha);
+    }
+
+    private Compilada operar(String operador, Expression a1, Compilada izquierda, Expression b1, Compilada derecha) {
 
         return switch (operador) {
 

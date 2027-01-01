@@ -3,6 +3,7 @@ package com.gerasql.interprete;
 import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
 import com.gerasql.parser.dto.Expression;
+import com.gerasql.storage.Row;
 import com.gerasql.storage.StorageEngine;
 import com.gerasql.storage.StorageEngine.Ubicacion;
 import com.gerasql.storage.Tipos;
@@ -36,7 +37,16 @@ class Planificador {
 
     // externa: es la derecha de un LEFT o FULL JOIN, y on decide si hay coincidencia.
     // conserva: lo es de un RIGHT o FULL JOIN
-    record Tabla(Ambito.Fuente fuente, TableSchema schema, boolean externa, boolean conserva, List<Filtro> on) {
+    record Tabla(Ambito.Fuente fuente, TableSchema schema, boolean externa, boolean conserva, List<Filtro> on,
+                 Derivada derivada) {
+
+        Tabla(Ambito.Fuente fuente, TableSchema schema, boolean externa, boolean conserva, List<Filtro> on) {
+            this(fuente, schema, externa, conserva, on, null);
+        }
+    }
+
+    // Una consulta en el FROM. depende son las tablas que usa si es LATERAL; fija, si siempre da las mismas filas
+    record Derivada(Supplier<List<Row>> filas, Set<Ambito.Fuente> depende, boolean fija) {
     }
 
     // Un paso del recorrido: leer una tabla y quedarse con las filas que cumplen.
@@ -107,6 +117,10 @@ class Planificador {
 
             for (Tabla tabla : reordenar ? restantes : restantes.subList(0, 1)) {
 
+                if (tabla.derivada() != null && !leidas.containsAll(tabla.derivada().depende())) {
+                    continue;
+                }
+
                 boolean soloOn = tabla.externa() || tabla.conserva() || !conWhere;
                 List<Filtro> utiles = new ArrayList<>(soloOn ? tabla.on() : pendientes);
 
@@ -136,6 +150,7 @@ class Planificador {
                 entera = elegido.texto().startsWith("toda la tabla");
             }
 
+            Tabla elegida = mejor;
             restantes.remove(mejor);
             leidas.add(mejor.fuente());
             filas = Math.max(1, filas * elegido.cantidad());
@@ -157,7 +172,8 @@ class Planificador {
             niveles.add(new Nivel(
                     mejor.fuente(), mejor.externa(), elegido.filas(),
                     reordenar ? List.of() : mejor.on().stream().map(Filtro::valor).toList(), despues,
-                    mejor.conserva() ? todas(mejor.schema()) : null
+                    !mejor.conserva() ? null : mejor.derivada() == null ? todas(mejor.schema())
+                            : () -> ubicaciones(elegida.derivada())
             ));
         }
 
@@ -172,6 +188,10 @@ class Planificador {
             Tabla tabla, List<Filtro> filtros, Set<Ambito.Fuente> leidas, double veces, boolean repetida,
             List<Integer> orden, boolean pocas
     ) {
+
+        if (tabla.derivada() != null) {
+            return elegirDerivada(tabla, filtros, leidas);
+        }
 
         TableSchema schema = tabla.schema();
         double total = storage.estimarFilas(schema);
@@ -294,6 +314,47 @@ class Planificador {
         }
 
         return mejor;
+    }
+
+    // shortcut: supone 1000 filas, o 10 si es LATERAL: estimarlas con el plan de la consulta si elige mal
+    private Acceso elegirDerivada(Tabla tabla, List<Filtro> filtros, Set<Ambito.Fuente> leidas) {
+
+        Derivada derivada = tabla.derivada();
+
+        if (!derivada.fija()) {
+            return new Acceso(() -> ubicaciones(derivada), 0, 100, 10, false, "subconsulta");
+        }
+
+        Supplier<List<Ubicacion>> filas = unaVez(() -> ubicaciones(derivada));
+
+        for (Filtro filtro : filtros) {
+            for (Comparacion c : filtro.comparaciones()) {
+                if (c.fuente() == tabla.fuente() && c.operador().equals("=") && c.campo() instanceof Integer columna
+                        && !c.usadas().isEmpty() && leidas.containsAll(c.usadas())) {
+
+                    Supplier<Map<Object, List<Ubicacion>>> porValor = unaVez(() -> agrupar(filas.get(), columna));
+
+                    return new Acceso(() -> {
+                        Object buscado = c.valor().get();
+                        return buscado == null ? List.of() : porValor.get().getOrDefault(Tipos.llave(buscado), List.of());
+                    }, 1500, 1, 10, false, "subconsulta, tabla hash por " + tabla.fuente().columnas.get(columna).getNombre());
+                }
+            }
+        }
+
+        return new Acceso(filas::get, 1000, 500, 1000, false, "subconsulta");
+    }
+
+    // Su posición solo sirve para distinguirlas
+    private static List<Ubicacion> ubicaciones(Derivada derivada) {
+
+        List<Ubicacion> ubicaciones = new ArrayList<>();
+
+        for (Row fila : derivada.filas().get()) {
+            ubicaciones.add(new Ubicacion(ubicaciones.size() >>> 16, ubicaciones.size() & 0xffff, fila));
+        }
+
+        return ubicaciones;
     }
 
     private static Map<Object, List<Ubicacion>> agrupar(Collection<Ubicacion> filas, int columna) {

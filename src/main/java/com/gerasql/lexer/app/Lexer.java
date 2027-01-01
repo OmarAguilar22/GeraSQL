@@ -40,6 +40,47 @@ public class Lexer {
     // Lo que puede seguir a los primeros dígitos: 3.14 es DECIMAL y 1.5e10 es FLOAT
     private static final Pattern FRACCION = Pattern.compile("(?:\\.[0-9]+)?([eE][+-]?[0-9]+)?");
 
+    private static final Pattern ENTRE_COMILLAS = Pattern.compile("\"([\\p{L}_][\\p{L}\\p{M}\\p{Nd}_]*)\"");
+
+    // E'...' de PostgreSQL: \n es un salto de línea. Devuelve dónde sigue el texto
+    private static int conEscapes(String texto, int inicio, StringBuilder valor) {
+
+        for (int i = inicio; i < texto.length(); i++) {
+
+            char c = texto.charAt(i);
+
+            if (c == '\'' && !texto.startsWith("''", i)) {
+                return i + 1;
+            }
+
+            if (c != '\\' && c != '\'') {
+                valor.append(c);
+                continue;
+            }
+
+            if (++i == texto.length()) {
+                break;
+            }
+
+            char escape = texto.charAt(i);
+
+            if (c == '\\' && (Character.isDigit(escape) || "xuU".indexOf(escape) >= 0)) {
+                throw new IllegalArgumentException("Error léxico: escape no admitido: \\" + escape);
+            }
+
+            valor.append(c == '\'' ? '\'' : switch (escape) {
+                case 'n' -> '\n';
+                case 'r' -> '\r';
+                case 't' -> '\t';
+                case 'b' -> '\b';
+                case 'f' -> '\f';
+                default -> escape;
+            });
+        }
+
+        throw new IllegalArgumentException("Error léxico: cadena de texto sin cerrar");
+    }
+
     public static List<Token> analizar(String texto) {
 
         List<Token> tokens = new ArrayList<>();
@@ -53,6 +94,46 @@ public class Lexer {
 
             if (Character.isWhitespace(caracter)) {
                 i++;
+                continue;
+            }
+
+            // Los de -- los quita antes quien los admite: aquí x--3 es x - -3
+            if (texto.startsWith("/*", i)) {
+                int fin = texto.indexOf("*/", i + 2);
+                if (fin < 0) {
+                    throw new IllegalArgumentException("Error léxico: comentario sin cerrar");
+                }
+                i = fin + 2;
+                continue;
+            }
+
+            // Un nombre entre comillas. Solo los que también se podrían escribir sin ellas: EXPORT los escribe así
+            if (caracter == '"') {
+                Matcher nombre = ENTRE_COMILLAS.matcher(texto).region(i, texto.length());
+                if (!nombre.lookingAt() || PALABRAS_RESERVADAS.contains(nombre.group(1).toUpperCase())) {
+                    throw new IllegalArgumentException("Error léxico: entre comillas dobles solo se admiten nombres con letras,"
+                            + " números y '_' que no sean palabras reservadas, en posición " + i);
+                }
+                tokens.add(new Token("IDENTIFIER", nombre.group(1)));
+                i = nombre.end();
+                continue;
+            }
+
+            // El valor de $1 se envía aparte
+            if (caracter == '$' && i + 1 < texto.length() && esDigito(texto.charAt(i + 1))) {
+                int fin = i + 1;
+                while (fin < texto.length() && esDigito(texto.charAt(fin))) {
+                    fin++;
+                }
+                tokens.add(new Token("PARAM", texto.substring(i + 1, fin)));
+                i = fin;
+                continue;
+            }
+
+            if ((caracter == 'E' || caracter == 'e') && texto.startsWith("'", i + 1)) {
+                StringBuilder valor = new StringBuilder();
+                i = conEscapes(texto, i + 2, valor);
+                tokens.add(new Token("STRING", valor.toString()));
                 continue;
             }
 
@@ -118,6 +199,13 @@ public class Lexer {
                 continue;
             }
 
+
+            // valor::TIPO es CAST(valor AS TIPO)
+            if (texto.startsWith("::", i)) {
+                tokens.add(new Token("CAST", "::"));
+                i += 2;
+                continue;
+            }
 
             if ("=<>!".indexOf(caracter) >= 0) {
 
