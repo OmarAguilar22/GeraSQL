@@ -51,7 +51,7 @@ public class Restricciones {
 
             if (columna.esSerial(schema.getTableName())) {
                 new Secuencias(catalog, storage).crear(
-                        Column.secuencia(schema.getTableName(), columna.getNombre()), 1, schema.getDueno());
+                        Column.secuencia(schema.getTableName(), columna.getNombre()), 1, 1, schema.getDueno());
             }
 
             if (columna.getDefecto() != null) {
@@ -66,14 +66,24 @@ public class Restricciones {
                 .forEach(r -> agregar(schema, r, usuario));
     }
 
-    public void eliminarTabla(TableSchema schema) {
+    // Las demás tablas con una clave foránea hacia esta
+    public List<TableSchema> apuntanA(TableSchema schema) {
+        return catalog.getSchemas().values().stream().filter(otra -> otra != schema
+                && otra.getForaneas().stream().anyMatch(f -> f.tabla().equals(schema.getTableName()))).toList();
+    }
 
-        for (TableSchema otra : catalog.getSchemas().values()) {
-            if (otra != schema && otra.getForaneas().stream().anyMatch(f -> f.tabla().equals(schema.getTableName()))) {
+    public void eliminarTabla(TableSchema schema, boolean cascada) {
+
+        for (TableSchema otra : apuntanA(schema)) {
+
+            if (!cascada) {
                 throw new IllegalArgumentException(
                         otra.getTableName() + " tiene una clave foránea hacia " + schema.getTableName()
                 );
             }
+
+            otra.getForaneas().removeIf(f -> f.tabla().equals(schema.getTableName()));
+            catalog.guardar();
         }
 
         rutinas.eliminarTriggers(schema.getTableName());

@@ -22,12 +22,14 @@ install -d -m 755 /opt/gerasql
 install -m 644 "$JAR" /opt/gerasql/gerasql.jar
 install -d -m 700 -o gerasql -g gerasql "$DATOS" "$DATOS/datos" "$DATOS/llave"
 
-cat > /usr/local/bin/gerasql-cliente <<FIN
+cat > /usr/local/bin/gerasql <<FIN
 #!/bin/sh
-# gerasql-cliente [IP:PUERTO]
-exec "$JAVA" -jar /opt/gerasql/gerasql.jar --conectar "\${1:-/run/gerasql/socket}"
+# gerasql [-h IP] [-p PUERTO] [-U USUARIO] [-c SQL]
+exec "$JAVA" -jar /opt/gerasql/gerasql.jar --conectar "\$@"
 FIN
-chmod 755 /usr/local/bin/gerasql-cliente
+chmod 755 /usr/local/bin/gerasql
+# El nombre anterior
+ln -sf gerasql /usr/local/bin/gerasql-cliente
 
 # Acceso con el icono en el menú de aplicaciones, si hay escritorio
 ICONO=$(dirname "$0")/gerasql.png
@@ -39,7 +41,7 @@ if [ -f "$ICONO" ]; then
 Type=Application
 Name=GeraSQL
 Comment=Consola de la base de datos GeraSQL
-Exec=/usr/local/bin/gerasql-cliente
+Exec=/usr/local/bin/gerasql
 Icon=gerasql
 Terminal=true
 Categories=Development;Database;
@@ -90,7 +92,7 @@ sleep 2
 systemctl --no-pager --lines=5 status gerasql
 
 echo
-echo "Para usarlo desde este equipo: sudo usermod -aG gerasql TU_USUARIO, vuelve a entrar y ejecuta gerasql-cliente"
+echo "Para usarlo desde este equipo: sudo usermod -aG gerasql TU_USUARIO, vuelve a entrar y ejecuta gerasql"
 
 if [ -n "$RED" ]; then
     echo "Los otros equipos piden una clave de red la primera vez. Para verla: sudo cat $DATOS/llave/llave.red"

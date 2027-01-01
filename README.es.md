@@ -71,7 +71,7 @@ Para entrar desde ese equipo:
 
 ```
 sudo usermod -aG gerasql TU_USUARIO
-gerasql-cliente
+gerasql
 ```
 
 Después de `usermod` hay que cerrar la sesión y volver a entrar.
@@ -97,13 +97,41 @@ La segunda orden muestra la huella y la tercera, la clave de red: es lo que pide
 Para abrir la consola:
 
 ```
-docker compose exec gerasql java -jar /opt/gerasql/gerasql.jar --conectar /run/gerasql/socket
+docker compose exec gerasql gerasql
 ```
 
 - `GERASQL_USUARIO` y `GERASQL_PUERTO`, también en `.env`, cambian el usuario y el puerto. El usuario y la contraseña solo se usan la primera vez, al crear la base.
 - `docker compose up -d --build` actualiza el servidor después de cambiar el código.
 - `docker compose down` conserva los datos. **`docker compose down -v` los borra**, junto con la llave.
 - Es para desarrollo: los datos y la llave quedan en el mismo volumen, y la contraseña, en `.env`.
+
+### La consola
+
+El comando `gerasql` es el cliente, como `psql` en PostgreSQL. Lo crea el instalador de Linux; `gerasql-cliente`, su nombre anterior, sigue funcionando.
+
+```
+gerasql                                              # el servidor de este equipo
+gerasql -h 192.168.0.10 -p 5454 -U ana               # otro servidor
+gerasql -U ana -c "SELECT * FROM pedidos"            # ejecuta una consulta y termina
+```
+
+| Opción | Qué indica | Si falta |
+|---|---|---|
+| `-h` | IP o nombre del servidor | `127.0.0.1` si pones `-p`; si no, el socket de este equipo |
+| `-p` | Puerto | `5454` |
+| `-U` | Usuario | Lo pregunta |
+| `-c` | Una instrucción, también `EXPORT DATABASE` | Abre la consola |
+
+Sin instalar, las mismas opciones van detrás de `java -jar gerasql-1.0-SNAPSHOT.jar`.
+
+**En un script**, guarda la contraseña en la variable `GERASQL_CLIENTE_PASSWORD` e indica `-U`. El resultado va a la salida normal y los errores a la de errores, con código de salida 1:
+
+```
+gerasql -U ana -c "SELECT * FROM pedidos" > pedidos.txt
+```
+
+- La contraseña no se puede escribir como opción: la verían los demás usuarios del equipo. Lo mismo pasa con el texto de `-c`, así que no pongas ahí datos secretos.
+- La primera vez que te conectes por red a un servidor, hazlo sin `-c`, para comprobar su huella y guardar la clave de red.
 
 ### Dónde se guarda todo
 
@@ -130,7 +158,7 @@ Abre o crea `gerasql.db` en la carpeta actual.
 | Opción | Qué hace |
 |---|---|
 | *(ninguna)* | Abre `gerasql.db` en la carpeta actual |
-| `--conectar SOCKET` o `--conectar IP:PUERTO` | Se conecta a un servidor |
+| `--conectar SOCKET` o `--conectar IP:PUERTO` | Se conecta a un servidor. Admite las [opciones de la consola](#la-consola) |
 | `--preparar BASE LLAVE` | Prepara una base para el servidor |
 | `--servidor BASE LLAVE SOCKET [IP:PUERTO]` | Arranca el servidor |
 | `--jobs` | Ejecuta las tareas pendientes y termina |
@@ -200,6 +228,7 @@ CREATE TABLE sesiones (id UUID PRIMARY KEY DEFAULT GEN_RANDOM_UUID(), producto I
 INSERT INTO sesiones (producto) VALUES (1);
 SELECT * FROM sesiones;
 CREATE SEQUENCE folio START WITH 1000;
+CREATE SEQUENCE bloques INCREMENT BY 50;
 SELECT NEXTVAL('folio');
 ALTER SEQUENCE folio RESTART WITH 5000;
 ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
@@ -212,7 +241,7 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 | `SERIAL` | Entero que aumenta solo: 1, 2, 3... Incluye `NOT NULL`, pero no `PRIMARY KEY` |
 | `DEFAULT valor` | Valor si no se indica la columna. Admite valores, cuentas y funciones del sistema |
 | `NOT NULL` | No admite `NULL`. Se pone o quita después con `ALTER COLUMN c SET NOT NULL` o `DROP NOT NULL` |
-| `CREATE SEQUENCE` | Contador independiente. `NEXTVAL('nombre')` da el siguiente número |
+| `CREATE SEQUENCE` | Contador independiente. `NEXTVAL('nombre')` da el siguiente número. Avanza de uno en uno, o lo que diga `INCREMENT BY` |
 
 - Una columna `SERIAL` usa la secuencia `TABLA_COLUMNA_SEQ`, que se borra con la tabla. Si insertas tú los números, ajústala después con `ALTER SEQUENCE ... RESTART WITH`.
 - Para conocer el número antes de insertar, pídelo con `SELECT NEXTVAL('productos_id_seq')` e insértalo tú.
@@ -230,6 +259,27 @@ UPDATE archivo SET nombre = (SELECT UPPER(p.nombre) FROM productos p WHERE p.id 
 - **`INSERT`** añade todas las filas del `SELECT` o ninguna.
 - **`UPDATE`** admite un `SELECT` entre paréntesis en `SET` y en `WHERE`. En `SET` debe dar una sola columna y como máximo una fila. Si no encuentra ninguna, guarda `NULL`: el `WHERE` del ejemplo evita que ocurra.
 - Hace falta permiso de `SELECT` en las tablas que se leen.
+
+### Recuperar las filas que cambian
+
+```sql
+INSERT INTO clientes (nombre) VALUES ('Ana'), ('Luis') RETURNING id;
+UPDATE productos SET precio = precio * 2 WHERE id = 1 RETURNING id, precio;
+DELETE FROM pedidos WHERE id = 10 RETURNING *;
+```
+
+- En `INSERT` y `UPDATE`, `RETURNING` devuelve cada fila como quedó guardada, con su `id` y lo que cambiaran los triggers. En `DELETE`, la fila que había. `RETURNING *` da todas las columnas.
+- Hace falta permiso de `SELECT` en la tabla.
+- No se puede usar dentro de un programa.
+
+### Eliminar tablas
+
+- `DROP TABLE IF EXISTS nombre` no falla si la tabla no existe. También vale con `DROP SEQUENCE`.
+- `DROP TABLE nombre CASCADE` quita además las claves foráneas de otras tablas que apuntan a ella. Las filas de esas tablas se quedan. Hay que ser dueño de todas.
+
+### Ver las tablas
+
+`SHOW COLUMNS` muestra las columnas de todas las tablas que puedes leer: tipo, si admiten `NULL`, valor por defecto y posición en la clave primaria. `SHOW INDEXES` y `SHOW FOREIGN KEYS` muestran los índices y las claves foráneas de esas tablas, y `SHOW SEQUENCES`, las secuencias que puedes usar.
 
 ### Esquemas
 
@@ -252,11 +302,19 @@ SELECT c.nombre, p.id FROM clientes c FULL JOIN pedidos p ON p.cliente = c.id;
 SELECT nombre FROM clientes WHERE id IN (SELECT cliente FROM pedidos WHERE total > 100);
 SELECT nombre FROM clientes c WHERE NOT EXISTS (SELECT id FROM pedidos p WHERE p.cliente = c.id);
 SELECT nombre FROM clientes WHERE nombre LIKE 'Jos%' ORDER BY nombre COLLATE 'es';
+SELECT nombre, CASE WHEN precio >= 1000 THEN 'caro' ELSE 'barato' END AS gama FROM productos WHERE precio BETWEEN 10 AND 5000;
+SELECT DISTINCT cliente FROM pedidos ORDER BY cliente;
+SELECT COUNT(DISTINCT cliente) FROM pedidos;
+SELECT nombre FROM clientes UNION SELECT nombre FROM productos ORDER BY nombre LIMIT 10;
 EXPLAIN SELECT * FROM pedidos WHERE id = 10;
 ```
 
-- `JOIN`, `LEFT JOIN`, `RIGHT JOIN` y `FULL JOIN`.
-- En `LIKE`, `%` es cualquier texto y `_` un carácter. `\` delante les quita ese significado. Distingue mayúsculas y acentos.
+- `JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `FULL JOIN` y `CROSS JOIN`. `FROM a, b` es lo mismo que `a CROSS JOIN b`: junta cada fila con todas.
+- En `LIKE`, `%` es cualquier texto y `_` un carácter. `\` delante les quita ese significado, u otro carácter si lo indicas: `LIKE '50!%' ESCAPE '!'`. Distingue mayúsculas y acentos.
+- `BETWEEN` incluye los dos extremos.
+- **`CASE`** también admite `CASE columna WHEN valor THEN ...`. Sin `ELSE`, lo que no coincide da `NULL`. Todas las ramas deben dar el mismo tipo, o números.
+- **`DISTINCT`** quita las filas repetidas. Con él, `ORDER BY` solo puede usar lo que está en el `SELECT`. También vale en `COUNT`, `SUM` y `AVG`.
+- **`UNION`** junta varios `SELECT` y quita las repetidas; `UNION ALL` las deja. Deben tener las mismas columnas, con tipos compatibles. Los nombres salen del primero, y `ORDER BY` y `LIMIT` valen para el conjunto. Para que valgan para uno solo, ponlo entre paréntesis: `(SELECT ... LIMIT 5) UNION (SELECT ... LIMIT 5)`.
 - `COLLATE 'es'` ordena con las reglas de un idioma.
 - `EXPLAIN` muestra cómo se buscarán las filas y qué índices se usan.
 - Entre enteros la división es entera: `7 / 2` da 3 y `7 / 2.0` da 3.5.
@@ -286,6 +344,12 @@ SELECT datos ->> 'envio', datos -> 'articulos' ->> 0 FROM pedidos WHERE id = 10;
 |---|---|
 | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` | Agregados |
 | `UPPER(t)`, `LOWER(t)`, `UNACCENT(t)` | Mayúsculas, minúsculas y texto sin acentos |
+| `TRIM(t)`, `LTRIM(t)`, `RTRIM(t)` | Quitan los espacios de los dos lados, del principio o del final |
+| `SUBSTRING(t, inicio, largo)` | Parte de un texto. La primera letra es la 1; sin `largo`, hasta el final |
+| `LOCATE(buscado, t)` | En qué letra empieza un texto dentro de otro, o 0 si no está |
+| `COALESCE(a, b, ...)` | El primero que no es `NULL` |
+| `NULLIF(a, b)` | `NULL` si son iguales; si no, `a` |
+| `ABS(n)`, `MOD(a, b)` | Valor sin signo y resto de la división |
 | `LENGTH(v)` | Caracteres de un texto o bytes de un `BLOB` |
 | `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE` | Momento y fecha actuales |
 | `GEN_RANDOM_UUID()` | Un `UUID` nuevo |
@@ -474,7 +538,7 @@ Para una copia cifrada, cierra la base o detén el servicio y copia el archivo `
 3. En el otro equipo:
 
    ```
-   java -jar gerasql-1.0-SNAPSHOT.jar --conectar 192.168.0.10:5454
+   java -jar gerasql-1.0-SNAPSHOT.jar -h 192.168.0.10 -p 5454
    ```
 
 La primera vez hay que confirmar que la huella coincide y escribir la clave de red. Copia esa clave por un medio seguro, como SSH o una memoria USB. Las dos quedan guardadas en `.gerasql-servidores`, en tu carpeta personal.
@@ -563,7 +627,7 @@ with gerasql.conectar(host='192.168.0.10', port=5454,
 - **Los valores van aparte, con `?`.** El conector los escapa y evita la inyección SQL. En Node.js se escriben dentro de la consulta: ``db.query`... WHERE cliente = ${nombre}` ``.
 - **Los tipos se conservan** en casi todos: un `INT` llega como número y `NULL` como el nulo del lenguaje. `DECIMAL` y las fechas llegan como texto, para no perder dígitos. En C y C++ todo llega como texto, salvo `NULL` y los bytes de un `BLOB`.
 - **Cada conexión atiende una consulta a la vez.**
-- No son drivers JDBC ni ODBC: no sirven para programas que los exijan, como DBeaver.
+- **El de Java incluye un driver JDBC y un dialecto de Hibernate**, con la API Criteria. No hay driver ODBC.
 
 ### Escribir otro conector
 
@@ -580,7 +644,8 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 - Una transacción debe caber en memoria.
 - Al abrir, se lee el archivo entero para comprobarlo.
 - `LIKE` recorre toda la tabla. Las columnas JSON no admiten índice.
-- No hay `INSERT ... RETURNING`, `UNION`, `CASE`, `BETWEEN`, `DISTINCT` ni controlador JDBC.
+- No se pueden añadir ni quitar columnas a una tabla ya creada.
+- Una columna se puede llamar `case` o `distinct`. Si detrás va un signo menos, un paréntesis u otro nombre, escribe su tabla delante: `tabla.distinct - 1`.
 
 ## Desarrollo
 
