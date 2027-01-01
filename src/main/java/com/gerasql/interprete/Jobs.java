@@ -14,7 +14,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 // Tareas programadas, guardadas en una tabla normal
 public class Jobs {
@@ -76,8 +78,17 @@ public class Jobs {
         storage.insertar(catalog.buscarTabla(TABLA), fila);
     }
 
-    public List<String> fuentes() {
-        return filas().stream().map(u -> (String) u.fila().getValores().get(FUENTE)).toList();
+    // La instrucción con la que se creó cada uno, por su nombre
+    public Map<String, String> fuentes() {
+
+        Map<String, String> fuentes = new LinkedHashMap<>();
+
+        for (Ubicacion job : filas()) {
+            List<Object> fila = job.fila().getValores();
+            fuentes.put((String) fila.get(NOMBRE), (String) fila.get(FUENTE));
+        }
+
+        return fuentes;
     }
 
     public void eliminar(String nombre) {
