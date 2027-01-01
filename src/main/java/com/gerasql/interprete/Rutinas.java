@@ -14,6 +14,7 @@ import com.gerasql.storage.Registro;
 import com.gerasql.storage.StorageEngine;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -59,14 +60,14 @@ public class Rutinas {
         objetos.clear();
         rutinas.clear();
 
-        fuentes().forEach(f -> registrar((CreateObject) new Parser(Lexer.analizar(f)).parse()));
+        fuentes().values().forEach(f -> registrar((CreateObject) new Parser(Lexer.analizar(f)).parse()));
     }
 
-    // La instrucción con la que se creó cada objeto
-    public List<String> fuentes() {
+    // La instrucción con la que se creó cada objeto, por su nombre
+    public Map<String, String> fuentes() {
 
         if (!catalog.existeTabla(TABLA)) {
-            return List.of();
+            return Map.of();
         }
 
         Map<String, Map<Integer, String>> partes = new TreeMap<>();
@@ -77,7 +78,10 @@ public class Rutinas {
                     .put((Integer) fila.get(2), (String) fila.get(3));
         }
 
-        return partes.values().stream().map(p -> String.join("", p.values())).toList();
+        Map<String, String> fuentes = new LinkedHashMap<>();
+        partes.forEach((nombre, p) -> fuentes.put(nombre, String.join("", p.values())));
+
+        return fuentes;
     }
 
     // dueno es null si lo crea un administrador

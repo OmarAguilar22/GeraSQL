@@ -93,14 +93,24 @@ public final class Exportacion {
         }
 
         // Al final, para que los triggers no actúen sobre las filas que se importan
-        List<String> programas = new ArrayList<>(rutinas.fuentes());
-        programas.addAll(new Jobs(catalog, storage).fuentes());
+        Jobs jobs = new Jobs(catalog, storage);
 
-        for (String programa : programas) {
-            trozo.append(programa.strip()).append(programa.strip().endsWith(";") ? "\n" : ";\n");
-        }
+        rutinas.fuentes().forEach((nombre, fuente) -> trozo.append(programa(fuente, catalog.usuarioDueno(nombre))));
+        jobs.fuentes().forEach((nombre, fuente) ->
+                trozo.append(programa(fuente, catalog.buscarUsuario(jobs.duenoDe(nombre)))));
 
         salida.accept(trozo.toString());
+    }
+
+    // Al importar, todo pasa a ser del administrador que importa. Lo que escribió otro usuario se ejecutaría
+    // entonces con permisos que no tenía: va como comentario, para que alguien lo revise antes
+    private static String programa(String fuente, User dueno) {
+
+        String sql = fuente.strip() + (fuente.strip().endsWith(";") ? "\n" : ";\n");
+
+        return dueno.isAdmin() ? sql
+                : "-- De " + dueno.getNombre() + ". Al importarlo tendría permisos de administrador: revísalo antes de activarlo\n-- "
+                + sql.strip().replace("\n", "\n-- ") + "\n";
     }
 
     private static String crearTabla(TableSchema tabla) {

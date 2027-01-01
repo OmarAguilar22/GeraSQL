@@ -127,6 +127,9 @@ public class Executor implements Conexion {
     // Contra la que se comprueban los usuarios que no existen, para tardar lo mismo
     private static final Credencial IMPOSIBLE = Credencial.imposible();
 
+    // Lo que una instrucción puede acumular antes de responder, en caracteres
+    private static final int MAX_RESULTADO = 64 << 20;
+
     // Tiempo máximo de cada instrucción; cero si no hay
     private Duration limite = Duration.ZERO;
 
@@ -220,7 +223,7 @@ public class Executor implements Conexion {
             // Lo que no es una consulta solo se da por hecho cuando está en el disco
             StringBuilder resultado = new StringBuilder();
             long commit = stmt instanceof Transaction t ? transaccion(t.tipo(), resultado)
-                    : escribir(stmt, sql, consulta ? salida : resultado::append, () -> resultado.setLength(0));
+                    : escribir(stmt, sql, consulta ? salida : parte -> acumular(resultado, parte), () -> resultado.setLength(0));
 
             if (!enTransaccion) {
                 pager.confirmar(commit);
@@ -262,6 +265,11 @@ public class Executor implements Conexion {
 
                         actual = preparar(suelta);
                         comprobarVigente(catalog);
+
+                        // Antes de detener a los demás: quien no tiene permiso no debe poder hacerlo
+                        if (solo) {
+                            autorizar(stmt);
+                        }
 
                         if (!actual.isExclusiva() && (solo || actual.isNecesitaExclusiva())) {
                             puerta = true;
@@ -306,6 +314,13 @@ public class Executor implements Conexion {
 
                         interprete.setAdelanto(null, null);
                         confirmarSecuencias();
+
+                        // Si no hizo nada, como cuando le falta permiso, no debe detener a quien cambie tablas
+                        if (propio != null && transaccion.isVacia() && !propio.escritura.tieneCambios()) {
+                            terminar(false);
+                            enTransaccion = true;
+                        }
+
                         usar(principal);
 
                         if (!isExclusiva()) {
@@ -970,11 +985,12 @@ public class Executor implements Conexion {
 
             throw e;
 
-        } catch (RuntimeException | StackOverflowError e) {
+        } catch (RuntimeException | Error e) {
 
+            // También si se agota la memoria: la siguiente instrucción guardaría lo que quedó a medias
             boolean habiaTransaccion = sesion.enTransaccion;
 
-            if (e instanceof StackOverflowError) {
+            if (e instanceof Error) {
                 pager.vaciarCache();
             }
 
@@ -985,7 +1001,8 @@ public class Executor implements Conexion {
             }
 
             throw new IllegalStateException(
-                    (e instanceof StackOverflowError ? "La instrucción es demasiado compleja" : e.getMessage())
+                    (e instanceof StackOverflowError ? "La instrucción es demasiado compleja"
+                            : e instanceof OutOfMemoryError ? "La instrucción necesita demasiada memoria" : e.getMessage())
                             + (habiaTransaccion ? ". La transacción se revirtió" : ""), e);
 
         } finally {
@@ -1026,7 +1043,7 @@ public class Executor implements Conexion {
                 StringBuilder resultado = new StringBuilder();
 
                 interprete.ejecutar(job.definicion().accion(), catalog.buscarUsuario(job.dueno()),
-                        ZoneId.systemDefault(), false, resultado::append);
+                        ZoneId.systemDefault(), false, parte -> acumular(resultado, parte));
 
                 jobs.registrar(job.definicion(), resultado.toString(), ahora);
                 confirmarTodo();
@@ -1036,9 +1053,9 @@ public class Executor implements Conexion {
                 revertir();
                 continue;
 
-            } catch (RuntimeException | StackOverflowError e) {
+            } catch (RuntimeException | Error e) {
 
-                if (e instanceof StackOverflowError) {
+                if (e instanceof Error) {
                     pager.vaciarCache();
                 }
 
@@ -1053,6 +1070,15 @@ public class Executor implements Conexion {
         }
 
         return ejecutados;
+    }
+
+    private static void acumular(StringBuilder resultado, String parte) {
+
+        if (resultado.length() + parte.length() > MAX_RESULTADO) {
+            throw new IllegalArgumentException("El resultado es demasiado grande: divídelo en varias instrucciones");
+        }
+
+        resultado.append(parte);
     }
 
     private static boolean soloCambiaFilas(Statement stmt) {

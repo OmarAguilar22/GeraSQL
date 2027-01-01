@@ -582,6 +582,8 @@ IMPORT DATABASE FROM 'copia.sql';
 
 - El archivo se crea en el equipo desde el que te conectas y **no está cifrado**.
 - Incluye tablas, datos, índices, claves, programas y tareas. No incluye usuarios ni permisos.
+- Al importar, todo pasa a ser del administrador que importa. Por eso los programas y tareas de quien no es administrador van como comentarios: si no, se ejecutarían con permisos de administrador. Revísalos antes de quitarles los guiones.
+- Las copias hechas con versiones anteriores no llevan esa protección. Revisa sus `CREATE` de programas y tareas antes de importarlas.
 - La importación es todo o nada, y debe caber en memoria.
 
 Para una copia cifrada, cierra la base o detén el servicio y copia el archivo `.db`. Si usas el servidor, copia también la carpeta de la llave, en otro sitio.
@@ -700,6 +702,8 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Límites
 
+- El servidor admite 50 sesiones por red y otras 50 desde el propio equipo. Además, 50 conexiones sin iniciar sesión desde cada IP, y 200 en total.
+- Lo que devuelve una instrucción que cambia datos no puede pasar de 64 millones de caracteres. Un `SELECT` normal no tiene ese límite.
 - Un corte de luz puede perder las últimas anotaciones del registro de consultas, pero no los datos.
 - Las transacciones se reparten el trabajo por instrucciones: mientras una instrucción cambia filas, las de otras conexiones esperan a que acabe. Guardar en el disco no cuenta. Tampoco buscar las filas de un `UPDATE` o `DELETE` que recorre la tabla, salvo que su `WHERE` lleve una subconsulta o una función tuya.
 - Una transacción puede ser más grande que la memoria: lo que no cabe va a un archivo temporal cifrado, `gerasql.db-tmp`. Sí deben caber las filas que cambia un solo `UPDATE` o `DELETE`, y la tabla al añadir una columna con `DEFAULT`, quitar una o cambiar su tipo.
