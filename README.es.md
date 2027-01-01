@@ -737,3 +737,7 @@ En Linux, el separador es `:` en vez de `;`.
 El trabajo pasa de `feature/trabajo` a `develop`, luego a `release/qa` para probarlo, y llega a `master` cuando es estable.
 
 No subas al repositorio archivos `.db` ni `.db-log`, copias `.sql` ni la carpeta de la llave.
+
+## Licencia
+
+[MIT](LICENSE): cualquiera puede usarlo, modificarlo y distribuirlo.
