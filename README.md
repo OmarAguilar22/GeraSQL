@@ -35,6 +35,8 @@ Want to learn how a database is built? Read **[How GeraSQL works inside](docs/ho
 - [Query log](#query-log)
 - [Backups](#backups)
 - [Connecting from another computer](#connecting-from-another-computer)
+- [Copies on other servers](#copies-on-other-servers)
+- [Programs made for PostgreSQL](#programs-made-for-postgresql)
 - [Using it from Java](#using-it-from-java)
 - [Using it from other languages](#using-it-from-other-languages)
 - [Limits](#limits)
@@ -368,6 +370,39 @@ EXPLAIN SELECT * FROM pedidos WHERE id = 10;
 - `EXPLAIN` shows how rows will be found and which indexes are used.
 - Division between integers is integer division: `7 / 2` is 3 and `7 / 2.0` is 3.5.
 
+### Advanced queries
+
+```sql
+WITH RECURSIVE equipo AS (
+    SELECT id, nombre, 0 AS nivel FROM empleados WHERE jefe IS NULL
+    UNION ALL
+    SELECT e.id, e.nombre, q.nivel + 1 FROM empleados e JOIN equipo q ON e.jefe = q.id
+)
+SELECT * FROM equipo ORDER BY nivel;
+
+SELECT c.nombre, u.total
+FROM clientes c
+CROSS JOIN LATERAL (SELECT total FROM pedidos WHERE cliente = c.id ORDER BY id DESC LIMIT 3) AS u;
+
+SELECT nombre, ROW_NUMBER() OVER (PARTITION BY ciudad ORDER BY total DESC) AS puesto FROM ventas;
+
+INSERT INTO visitas (pagina, n) VALUES ('inicio', 1)
+ON CONFLICT (pagina) DO UPDATE SET n = visitas.n + EXCLUDED.n;
+
+SELECT TO_CHAR(DATE_TRUNC('month', fecha), 'YYYY-MM') AS mes, STRING_AGG(nombre, ', ' ORDER BY nombre)
+FROM ventas GROUP BY DATE_TRUNC('month', fecha);
+```
+
+- **Subqueries in `FROM`:** they need a name. With `LATERAL` they see the tables that come before them.
+- **`WITH`:** each query is computed once even if used several times, and sees the previous ones. With `RECURSIVE` it uses itself, up to 1,000,000 rows. With `UNION` instead of `UNION ALL`, a cycle ends.
+- **`OVER`:** supports `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE` and the aggregates, but not `ROWS BETWEEN`. To filter by its result, put it in a subquery.
+- **`ON CONFLICT`:** `DO NOTHING` does not need columns. `DO UPDATE` needs the `SELECT` and `UPDATE` privileges.
+- **`ILIKE`** is `LIKE` ignoring case. It does not use indexes.
+- **`value::TYPE`** is `CAST(value AS TYPE)`.
+- **`TO_CHAR`** uses PostgreSQL patterns for dates and numbers.
+- **Sharing work between programs:** `SELECT ... LIMIT 1 FOR UPDATE SKIP LOCKED` takes the first row nobody has locked. With `NOWAIT` it fails instead of waiting.
+- **Numbered locks:** `pg_advisory_lock(7)`, `pg_try_advisory_lock(7)` and `pg_advisory_unlock(7)`, and the `xact` ones, released when the transaction ends.
+
 ### Dates and time zones
 
 ```sql
@@ -629,6 +664,43 @@ For an encrypted backup, close the database or stop the service and copy the `.d
 
 The first time, you have to confirm that the fingerprint matches and type the network key. Copy that key over a safe channel, such as SSH or a USB drive. Both are saved in `.gerasql-servidores`, in your home folder.
 
+## Copies on other servers
+
+A copy follows another server and only accepts queries. Use it to share out reads and to keep the data on another computer.
+
+1. Set up the second server as usual. Its database must have no tables: its users are replaced by those of the main server.
+2. Next to its key, create the file `llave.replica` (on Linux, `/var/lib/gerasql/llave/llave.replica`), readable only by its system user, with the details of an administrator of the main server:
+
+```
+PRIMARIO=192.168.0.10:5454
+HUELLA=AB:CD:...
+CLAVE_DE_RED=...
+USUARIO=ADMIN
+PASSWORD=...
+```
+
+3. Restart it. It copies everything and then receives each change, usually in under a second. If the connection drops, it reconnects and receives only what changed.
+
+- **If the main server is lost,** delete `llave.replica` on the copy and restart it: from then on it accepts changes. You have to do this yourself: there is no automatic failover. What was committed just before the failure may not have arrived.
+- Whoever has the `llave.replica` file can read all the data of the main server.
+- The query log is not copied, and scheduled jobs only run on the main server.
+
+## Programs made for PostgreSQL
+
+GeraSQL also understands the PostgreSQL protocol, so you can use it with libraries such as `pg` for Node.js. It is off. To turn it on, start the server with the variable `GERASQL_POSTGRES=127.0.0.1:5432`:
+
+```js
+const pool = new Pool({ host: '127.0.0.1', port: 5432, user: 'admin', password, ssl: { rejectUnauthorized: false } });
+const { rows } = await pool.query('SELECT * FROM clientes WHERE id = $1', [7]);
+```
+
+- **It is less secure than the normal port:** it uses TLS and a password, but not the network key. Also, `rejectUnauthorized: false` does not check which server you are talking to. Use it on the same computer or on a trusted network.
+- The values of `$1` travel separately from the SQL, so there is no injection.
+- After an error, a transaction only accepts `ROLLBACK`, as in PostgreSQL.
+- Names in double quotes are not case sensitive, and cannot contain spaces or be reserved words.
+- There is no `SAVEPOINT`, `COPY`, lists (`ANY($1)`) or query cancellation. `information_schema` only has `tables` and `columns`, and the `pg_` tables are empty. An ORM may need some of this: try it first.
+- It is tested with `pg`. Other programs may work, but have not been tested.
+
 ## Using it from Java
 
 With the jar on the classpath. A database in a file:
@@ -725,7 +797,7 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Limits
 
-- The server accepts 50 sessions over the network and another 50 from the same computer. Also, each IP can open 50 connections without logging in, and recovers one per second. Logging in does not use them up. There is room for 200 without a session in total: if more arrive, the oldest are closed. This slows down an attack, but does not replace a firewall.
+- The server accepts 50 sessions over the network and another 50 from the same computer. Also, each IP can open 50 connections without logging in, and recovers one per second. Logging in does not use them up. There is room for 200 without a session in total: if more arrive, the oldest are closed. This slows down an attack, but does not replace a firewall. To change the 50 sessions, start the server with the variable `GERASQL_CONEXIONES=200`.
 - What a statement that changes data returns cannot exceed 64 million characters. A normal `SELECT` does not have this limit.
 - A power cut can lose the last entries of the query log, but not your data.
 - Transactions share the work statement by statement: while one statement changes rows, those of other connections wait for it to finish. Saving to disk does not count. Neither does finding the rows of an `UPDATE` or `DELETE` that scans the table, unless its `WHERE` has a subquery or one of your functions.

@@ -12,6 +12,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -26,6 +28,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.IntFunction;
+import java.util.stream.IntStream;
 
 // Archivo: el bloque 0 es el encabezado de Cifrado y la página N está cifrada en el bloque N + 1.
 // Página 0: firma, nextFreePageId y el principio del Catalog.
@@ -66,6 +69,9 @@ public final class Pager implements Paginas, AutoCloseable {
     private byte[][] porComprobar;
 
     private static final int HOJA = 32;
+
+    // Del resumen de una página
+    public static final int HUELLA = 32;
 
     // null si no se usa
     private final Testigo testigo;
@@ -123,8 +129,8 @@ public final class Pager implements Paginas, AutoCloseable {
     // Las que se están escribiendo
     private TreeMap<Integer, Page> escribiendo = new TreeMap<>();
 
-    // El último commit que cambió cada página, desde que se abrió la base. Solo con el turno
-    private final Map<Integer, Long> ultimoCambio = new HashMap<>();
+    // El último commit que cambió cada página, desde que se abrió la base. Solo se cambia con el turno
+    private final Map<Integer, Long> ultimoCambio = new ConcurrentHashMap<>();
 
     // Protege escrito, porEscribir y escribiendo
     private final Object cola = new Object();
@@ -714,6 +720,11 @@ public final class Pager implements Paginas, AutoCloseable {
             return sucias.containsKey(pageId) || ultimoCambio.getOrDefault(pageId, 0L) > commit;
         }
 
+        // La página entera, aunque aún no exista
+        public void reemplazar(int pageId, byte[] bytes) {
+            poner(pageId, new Page(bytes));
+        }
+
         public boolean tieneCambios() {
             return !sucias.isEmpty();
         }
@@ -1027,6 +1038,9 @@ public final class Pager implements Paginas, AutoCloseable {
         long commit = escrito.commit() + 1;
         Confirmado nuevo = new Confirmado(commit, escritura.cambioCatalogo ? commit : escrito.catalogo());
 
+        // Antes de que otro hilo pueda confirmarla: una copia que ya la viera no debe perderse estas páginas
+        sucias.keySet().forEach(pageId -> ultimoCambio.put(pageId, commit));
+
         if (anterior != null || escritura.usaTemporal) {
 
             // Otra clave, o páginas que no están en memoria
@@ -1044,8 +1058,6 @@ public final class Pager implements Paginas, AutoCloseable {
                 escrito = nuevo;
             }
         }
-
-        sucias.keySet().forEach(pageId -> ultimoCambio.put(pageId, commit));
 
         for (Escritura otra : abiertas) {
             otra.obsoleta |= otra != escritura && !Collections.disjoint(otra.sucias.keySet(), sucias.keySet());
@@ -1120,6 +1132,10 @@ public final class Pager implements Paginas, AutoCloseable {
     // El número de la última transacción, aunque aún no esté en el disco
     public long ultimoCommit() {
         return escrito.commit();
+    }
+
+    public long ultimoDurable() {
+        return durable.commit();
     }
 
     // Espera a que la transacción sobreviva a un corte de luz. Una sola escritura sirve a todas las que esperan
@@ -1310,6 +1326,48 @@ public final class Pager implements Paginas, AutoCloseable {
 
         public long commit() {
             return confirmado.commit();
+        }
+
+        // Para las copias de la base en otros servidores
+        public byte[] bytes(int pageId) {
+            return pagina(pageId).bytes();
+        }
+
+        private int paginas() {
+            return pagina(0).getDatos().getInt(4);
+        }
+
+        // El resumen de cada página, uno tras otro
+        public byte[] huellas() {
+
+            ByteBuffer huellas = ByteBuffer.allocate(Math.multiplyExact(paginas(), HUELLA));
+
+            for (int id = 0; huellas.hasRemaining(); id++) {
+                huellas.put(resumen(id));
+            }
+
+            return huellas.array();
+        }
+
+        // Las que no son iguales que las de otra base
+        public List<Integer> distintas(byte[] huellas) {
+            return IntStream.range(0, paginas()).filter(id -> (id + 1) * HUELLA > huellas.length
+                    || !Arrays.equals(resumen(id), Arrays.copyOfRange(huellas, id * HUELLA, (id + 1) * HUELLA))).boxed().toList();
+        }
+
+        // Puede incluir alguna que cambió después
+        public List<Integer> cambiadas(long desde) {
+            int paginas = paginas();
+            return ultimoCambio.entrySet().stream().filter(cambio -> cambio.getValue() > desde && cambio.getKey() < paginas)
+                    .map(Map.Entry::getKey).sorted().toList();
+        }
+
+        private byte[] resumen(int pageId) {
+            try {
+                return MessageDigest.getInstance("SHA-256").digest(bytes(pageId));
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
+            }
         }
 
         // Cambia solo cuando cambia el catálogo

@@ -120,6 +120,16 @@ public class StorageEngine {
         filas.forEach(transaccion::bloquearFila);
     }
 
+    // false si la tiene bloqueada otra transacción
+    public boolean estaLibre(Ubicacion fila) {
+        try {
+            transaccion.comprobarFila(fila);
+            return true;
+        } catch (Transaccion.Ocupado e) {
+            return false;
+        }
+    }
+
     // La fila con esta clave no se debe borrar mientras dure la transacción: otra que inserta apunta a ella
     public void bloquearReferencia(Index indice, List<Object> clave) {
         transaccion.bloquear(claveUnica(indice, clave), true);

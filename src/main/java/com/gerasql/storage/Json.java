@@ -47,6 +47,11 @@ public record Json(String texto) {
         return null;
     }
 
+    // Los elementos de una lista
+    public List<Json> elementos() {
+        return new Lector(texto).lista(0).stream().map(Json::new).toList();
+    }
+
     // El contenido si es un texto, el JSON si es otra cosa, y null si es null
     public String comoTexto() {
         return texto.equals("null") ? null : texto.startsWith("\"") ? new Lector(texto).cadena() : texto;

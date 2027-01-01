@@ -16,12 +16,15 @@ import java.util.function.Consumer;
 // Mensajes entre cliente y servidor: longitud y texto en UTF-8.
 // El cliente envía el saludo, usuario y contraseña, y luego instrucciones. Cada respuesta son cero o más partes
 // [ PARTE | texto ] y termina con [ CORRECTA o ERROR | en transacción | texto ]
-class Canal implements AutoCloseable {
+class Canal implements Closeable {
 
     // El saludo elige cómo llegan los resultados: como los muestra la consola, o en JSON para los conectores.
     // Cambiar el número si un conector anterior dejaría de entender al servidor
     static final String SALUDO_TEXTO = "GeraSQL/1 texto";
     static final String SALUDO_JSON = "GeraSQL/1 json";
+
+    // Después de identificarse ya no se usan estos mensajes, sino los de Replica
+    static final String SALUDO_REPLICA = "GeraSQL/1 replica";
 
     // Un cliente no debe poder reservar la memoria que quiera en el servidor, y menos sin identificarse
     static final int MAX_CREDENCIAL = 1024;
@@ -46,6 +49,14 @@ class Canal implements AutoCloseable {
     }
 
     record Respuesta(boolean correcta, boolean enTransaccion, String texto) {
+    }
+
+    DataInputStream entrada() {
+        return entrada;
+    }
+
+    DataOutputStream salida() {
+        return salida;
     }
 
     void enviar(String texto) throws IOException {

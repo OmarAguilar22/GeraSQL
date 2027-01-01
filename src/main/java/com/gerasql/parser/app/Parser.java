@@ -30,7 +30,7 @@ public class Parser {
     // No pueden ser alias sin AS: "a LEFT JOIN b" se leería como un INNER JOIN con alias LEFT
     private static final Set<String> NO_ALIAS = Set.of(
             "INNER", "JOIN", "ON", "AS", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
-            "USING", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "RETURNING", "FOR"
+            "USING", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "RETURNING", "FOR", "LATERAL"
     );
 
     // Lo que puede seguir a una columna llamada case
@@ -39,16 +39,27 @@ public class Parser {
             "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "RETURNING"
     );
 
-    public static final Set<String> AGREGADOS = Set.of("COUNT", "SUM", "AVG", "MIN", "MAX");
+    public static final Set<String> AGREGADOS = Set.of("COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG");
 
     private final List<Token> tokens;
+    // Las de los WITH que rodean a lo que se está leyendo
+    private Map<String, Select.Derivada> conTablas = Map.of();
+
     private int posicion = 0;
 
     private int profundidad = 0;
     private int operaciones = 0;
 
+    // Los valores de $1, $2...
+    private final List<Expression.Literal> parametros;
+
     public Parser(List<Token> tokens) {
+        this(tokens, List.of());
+    }
+
+    public Parser(List<Token> tokens, List<Expression.Literal> parametros) {
         this.tokens = tokens;
+        this.parametros = parametros;
     }
 
 
@@ -217,15 +228,7 @@ public class Parser {
             default -> parseDatos();
         };
 
-        if (resultado instanceof Select select && avanzarSiPalabra("FOR")) {
-
-            expectPalabra("UPDATE");
-
-            if (select.tablas().isEmpty() || select.distinto() || !select.grupo().isEmpty() || select.having() != null
-                    || !select.uniones().isEmpty()) {
-                throw error("FOR UPDATE necesita una tabla, sin DISTINCT, GROUP BY ni UNION");
-            }
-
+        if (resultado instanceof Select select && select.espera() != null) {
             resultado = new SelectParaCambiar(select);
         }
 
@@ -240,6 +243,15 @@ public class Parser {
     private Statement parseDatos() {
         return switch (palabra(peek())) {
             case "SELECT", "LPAREN" -> parseSelect();
+            case "WITH" -> {
+                Map<String, Select.Derivada> anteriores = conTablas;
+                try {
+                    parseWith();
+                    yield parseDatos();
+                } finally {
+                    conTablas = anteriores;
+                }
+            }
             case "EXPLAIN" -> {
                 advance();
                 yield new Explain(parseSelect());
@@ -415,10 +427,25 @@ public class Parser {
     }
 
 
+    private boolean avanzarSiNoExiste() {
+
+        if (!esPalabra("IF") || !tokens.get(posicion + 1).getTipo().equals("NOT")) {
+            return false;
+        }
+
+        advance();
+        advance();
+        expectPalabra("EXISTS");
+
+        return true;
+    }
+
+
     private CreateTable parseCreateTable() {
 
         expect("TABLE");
 
+        boolean siNoExiste = avanzarSiNoExiste();
         String tableName = nombreTabla();
         List<Column> columnas = new ArrayList<>();
         List<String> noNulas = new ArrayList<>();
@@ -445,7 +472,7 @@ public class Parser {
             throw error("Una tabla solo puede tener una PRIMARY KEY");
         }
 
-        return new CreateTable(tableName, columnas, noNulas, restricciones);
+        return new CreateTable(tableName, siNoExiste, columnas, noNulas, restricciones);
     }
 
 
@@ -651,13 +678,7 @@ public class Parser {
 
         avanzarSiPalabra("COLUMN");
 
-        boolean siNoExiste = esPalabra("IF") && tokens.get(posicion + 1).getTipo().equals("NOT");
-
-        if (siNoExiste) {
-            advance();
-            advance();
-            expectPalabra("EXISTS");
-        }
+        boolean siNoExiste = avanzarSiNoExiste();
 
         List<String> noNulas = new ArrayList<>();
         List<Constraint> restricciones = new ArrayList<>();
@@ -819,13 +840,39 @@ public class Parser {
         List<String> columnas = peek().getTipo().equals("LPAREN") && !esSelectEntreParentesis()
                 ? parseColumnas() : List.of();
 
-        if (peek().getTipo().equals("SELECT") || esSelectEntreParentesis()) {
-            return new Insert(tableName, columnas, null, parseSelect(), parseReturning());
+        if (esSelect(posicion) || esSelectEntreParentesis()) {
+            return new Insert(tableName, columnas, null, parseSelect(), parseConflicto(), parseReturning());
         }
 
         expect("VALUES");
 
-        return new Insert(tableName, columnas, lista(this::parseFila), null, parseReturning());
+        return new Insert(tableName, columnas, lista(this::parseFila), null, parseConflicto(), parseReturning());
+    }
+
+
+    private Insert.Conflicto parseConflicto() {
+
+        if (!avanzarSiPalabra("ON")) {
+            return null;
+        }
+
+        expectPalabra("CONFLICT");
+
+        List<String> columnas = peek().getTipo().equals("LPAREN") ? parseColumnas() : List.of();
+
+        expectPalabra("DO");
+
+        if (avanzarSiPalabra("NOTHING")) {
+            return new Insert.Conflicto(columnas, null, null);
+        }
+
+        if (columnas.isEmpty()) {
+            throw error("ON CONFLICT DO UPDATE necesita las columnas de la clave: ON CONFLICT (id) DO UPDATE");
+        }
+
+        expect("UPDATE");
+
+        return new Insert.Conflicto(columnas, parseAsignaciones(), parseWhere());
     }
 
 
@@ -842,7 +889,9 @@ public class Parser {
     private List<Expression> parseFila() {
 
         expect("LPAREN");
-        List<Expression> valores = lista(this::parseExpresion);
+        List<Expression> valores = lista(() -> esPalabra("DEFAULT")
+                && Set.of("COMMA", "RPAREN").contains(tokens.get(posicion + 1).getTipo()) && avanzarSiPalabra("DEFAULT")
+                ? Insert.POR_DEFECTO : parseExpresion());
         expect("RPAREN");
 
         return valores;
@@ -856,6 +905,11 @@ public class Parser {
 
     // ((SELECT 1) UNION SELECT 2) es una consulta; ((SELECT 1) + 2), una cuenta
     private boolean esSelect(int inicio) {
+
+        if (palabra(tokens.get(inicio)).equals("WITH")
+                && tokens.get(inicio + 1).getTipo().equals("IDENTIFIER")) {
+            return true;
+        }
 
         int fin = inicio;
 
@@ -883,7 +937,7 @@ public class Parser {
     // CASE y DISTINCT no son palabras reservadas: si detrás no empieza un valor, es una columna que se llama así
     private boolean sigueUnValor(Set<String> otras) {
         Token siguiente = tokens.get(posicion + 1);
-        return Set.of("NUMBER", "DECIMAL", "FLOAT", "STRING", "NULL", "LPAREN", "MINUS", "NOT", "IDENTIFIER")
+        return Set.of("NUMBER", "DECIMAL", "FLOAT", "STRING", "PARAM", "NULL", "LPAREN", "MINUS", "NOT", "IDENTIFIER")
                 .contains(siguiente.getTipo()) && !otras.contains(palabra(siguiente));
     }
 
@@ -894,7 +948,109 @@ public class Parser {
     }
 
 
+    // WITH nombre (columnas) AS (SELECT ...), ... Las siguientes ven a las anteriores
+    private void parseWith() {
+
+        expectPalabra("WITH");
+
+        boolean recursivas = avanzarSiPalabra("RECURSIVE");
+
+        do {
+
+            String nombre = identificador();
+            List<String> columnas = peek().getTipo().equals("LPAREN") ? parseColumnas() : List.of();
+
+            expectPalabra("AS");
+
+            // PostgreSQL deja elegir si se calcula aparte: aquí siempre
+            if (avanzarSi("NOT") | avanzarSiPalabra("MATERIALIZED")) {
+                avanzarSiPalabra("MATERIALIZED");
+            }
+
+            Select.Derivada tabla = new Select.Derivada(nombre, columnas, false, true);
+            Map<String, Select.Derivada> anteriores = conTablas;
+
+            if (recursivas) {
+                definir(tabla);
+            }
+
+            expect("LPAREN");
+
+            if (!esSelect(posicion)) {
+                throw error("WITH solo admite consultas");
+            }
+
+            tabla.select = anidado(this::parseSelect);
+            expect("RPAREN");
+
+            conTablas = anteriores;
+            definir(tabla);
+
+        } while (avanzarSi("COMMA"));
+    }
+
+
+    private void definir(Select.Derivada tabla) {
+        Map<String, Select.Derivada> nuevas = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        nuevas.putAll(conTablas);
+        nuevas.put(tabla.nombre, tabla);
+        conTablas = nuevas;
+    }
+
+
     private Select parseSelect() {
+
+        Map<String, Select.Derivada> anteriores = conTablas;
+
+        try {
+
+            if (esPalabra("WITH")) {
+                parseWith();
+            }
+
+            Select select = parseUnion();
+
+            return esPalabra("FOR") && palabra(tokens.get(posicion + 1)).equals("UPDATE")
+                    ? parseParaCambiar(select) : select;
+
+        } finally {
+            conTablas = anteriores;
+        }
+    }
+
+
+    private Select parseParaCambiar(Select select) {
+
+        advance();
+        advance();
+
+        if (select.tablas().isEmpty() || select.distinto() || !select.grupo().isEmpty() || select.having() != null
+                || !select.uniones().isEmpty()) {
+            throw error("FOR UPDATE necesita un SELECT de tablas, sin DISTINCT, GROUP BY ni UNION");
+        }
+
+        if (select.tablas().stream().anyMatch(t -> t.derivada() != null)) {
+            throw error("FOR UPDATE solo admite tablas: ponlo dentro de la subconsulta");
+        }
+
+        Select.Espera espera = Select.Espera.ESPERAR;
+
+        if (avanzarSiPalabra("NOWAIT")) {
+            espera = Select.Espera.FALLAR;
+        } else if (avanzarSiPalabra("SKIP")) {
+            expectPalabra("LOCKED");
+            espera = Select.Espera.SALTAR;
+        }
+
+        if (select.tablas().size() > 1 && espera != Select.Espera.ESPERAR) {
+            throw error("SKIP LOCKED y NOWAIT solo admiten una tabla");
+        }
+
+        return select.con(espera);
+    }
+
+
+    private Select parseUnion() {
 
         boolean entreParentesis = peek().getTipo().equals("LPAREN");
         Select primero = parseOperando();
@@ -952,7 +1108,7 @@ public class Parser {
 
         if (avanzarSi("FROM")) {
 
-            tablas.add(new Select.Tabla(nombreTabla(), parseAlias(), null, false, false));
+            tablas.add(parseTabla(null, false, false));
 
             while (esPalabra("INNER") || esPalabra("JOIN") || esPalabra("LEFT")
                     || esPalabra("RIGHT") || esPalabra("FULL") || esPalabra("CROSS") || peek().getTipo().equals("COMMA")) {
@@ -964,7 +1120,7 @@ public class Parser {
                         expectPalabra("JOIN");
                     }
 
-                    tablas.add(new Select.Tabla(nombreTabla(), parseAlias(), new Expression.Literal(true), false, false));
+                    tablas.add(parseTabla(new Expression.Literal(true), false, false));
                     continue;
                 }
 
@@ -978,12 +1134,16 @@ public class Parser {
 
                 expectPalabra("JOIN");
 
-                String tableName = nombreTabla();
-                String alias = parseAlias();
+                Select.Tabla tabla = parseTabla(null, externa, conserva);
+
+                if (conserva && tabla.derivada() != null && tabla.derivada().lateral) {
+                    throw error("LATERAL no se puede usar con RIGHT ni FULL JOIN");
+                }
 
                 expectPalabra("ON");
 
-                tablas.add(new Select.Tabla(tableName, alias, parseExpresion(), externa, conserva));
+                tablas.add(new Select.Tabla(
+                        tabla.nombre(), tabla.alias(), parseExpresion(), externa, conserva, tabla.derivada()));
             }
 
         } else if (columnas.isEmpty()) {
@@ -1006,6 +1166,44 @@ public class Parser {
         Expression having = avanzarSiPalabra("HAVING") ? parseExpresion() : null;
 
         return new Select(distinto, columnas, tablas, where, grupo, having, List.of(), List.of(), null, null);
+    }
+
+
+    // tabla, tabla de WITH o [LATERAL] (SELECT ...), con su alias
+    private Select.Tabla parseTabla(Expression on, boolean externa, boolean conserva) {
+
+        boolean lateral = esPalabra("LATERAL") && tokens.get(posicion + 1).getTipo().equals("LPAREN")
+                && avanzarSiPalabra("LATERAL");
+
+        if (lateral || esSelectEntreParentesis()) {
+
+            contar();
+            expect("LPAREN");
+            Select select = anidado(this::parseSelect);
+            expect("RPAREN");
+
+            String alias = parseAlias();
+
+            if (alias == null) {
+                throw error("Una subconsulta en FROM necesita un nombre: FROM (SELECT ...) AS nombre");
+            }
+
+            List<String> columnas = peek().getTipo().equals("LPAREN") ? parseColumnas() : List.of();
+            Select.Derivada derivada = new Select.Derivada(alias, columnas, lateral, false);
+            derivada.select = select;
+
+            return new Select.Tabla(alias, alias, on, externa, conserva, derivada);
+        }
+
+        String nombre = nombreTabla();
+        Select.Derivada derivada = conTablas.isEmpty() ? null : conTablas.get(nombre);
+
+        // Aún no se terminó de leer: se usa a sí misma
+        if (derivada != null && derivada.select == null) {
+            derivada.recursiva = true;
+        }
+
+        return new Select.Tabla(nombre, parseAlias(), on, externa, conserva, derivada);
     }
 
 
@@ -1059,6 +1257,12 @@ public class Parser {
 
         String tableName = nombreTabla();
 
+        return new Update(tableName, parseAsignaciones(), parseWhere(), parseReturning());
+    }
+
+
+    private Map<String, Expression> parseAsignaciones() {
+
         expect("SET");
 
         Map<String, Expression> asignaciones = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -1075,7 +1279,7 @@ public class Parser {
 
         } while (avanzarSi("COMMA"));
 
-        return new Update(tableName, asignaciones, parseWhere(), parseReturning());
+        return asignaciones;
     }
 
 
@@ -1488,8 +1692,8 @@ public class Parser {
 
         Expression izquierda = parseSuma();
 
-        // IN, LIKE y BETWEEN no son palabras reservadas: el resto se compara por el tipo del token
-        switch (esPalabra("IN") || esPalabra("LIKE") || esPalabra("BETWEEN") ? "IN" : peek().getTipo()) {
+        // IN, LIKE, ILIKE y BETWEEN no son palabras reservadas: el resto se compara por el tipo del token
+        switch (esPalabra("IN") || esPalabra("LIKE") || esPalabra("ILIKE") || esPalabra("BETWEEN") ? "IN" : peek().getTipo()) {
 
             case "EQUALS", "OPERATOR" -> {
                 String operador = advance().getValor();
@@ -1506,8 +1710,15 @@ public class Parser {
             case "NOT", "IN" -> {
                 boolean negado = avanzarSi("NOT");
 
-                if (avanzarSiPalabra("LIKE")) {
+                boolean sinMayusculas = avanzarSiPalabra("ILIKE");
+
+                if (sinMayusculas || avanzarSiPalabra("LIKE")) {
                     Expression patron = parseSuma();
+
+                    if (sinMayusculas) {
+                        izquierda = new Expression.Llamada("LOWER", List.of(izquierda));
+                        patron = new Expression.Llamada("LOWER", List.of(patron));
+                    }
 
                     if (avanzarSiPalabra("ESCAPE")) {
                         patron = new Expression.Llamada("LIKE ESCAPE", List.of(patron, parseSuma()));
@@ -1623,7 +1834,7 @@ public class Parser {
 
         // El número se lee con su signo: -2147483648 es INT, 2147483648 no
         if (Set.of("NUMBER", "DECIMAL", "FLOAT").contains(peek().getTipo())) {
-            return new Expression.Literal(numero("-" + advance().getValor()));
+            return parseSufijos(new Expression.Literal(numero("-" + advance().getValor())));
         }
 
         contar();
@@ -1643,6 +1854,11 @@ public class Parser {
 
                 expresion = binaria(operador, expresion,
                         peek().getTipo().equals("MINUS") ? parseUnario() : parsePrimario());
+
+            } else if (avanzarSi("CAST")) {
+
+                contar();
+                expresion = new Expression.Conversion(expresion, parseTipo());
 
             } else if (esPalabra("AT") && palabra(tokens.get(posicion + 1)).equals("TIME")) {
 
@@ -1691,6 +1907,14 @@ public class Parser {
 
             case "STRING" -> {
                 return new Expression.Literal(advance().getValor());
+            }
+
+            case "PARAM" -> {
+                String numero = advance().getValor();
+                if (numero.length() > 5 || Integer.parseInt(numero) < 1 || Integer.parseInt(numero) > parametros.size()) {
+                    throw error("Falta el valor de $" + numero);
+                }
+                return parametros.get(Integer.parseInt(numero) - 1);
             }
 
             case "NULL" -> {
@@ -1770,15 +1994,15 @@ public class Parser {
                 contar();
 
                 if (referencia.calificador() == null && AGREGADOS.contains(nombre.toUpperCase(Locale.ROOT))) {
-                    return parseAgregado(nombre.toUpperCase(Locale.ROOT));
+                    return parseVentana(parseAgregado(nombre.toUpperCase(Locale.ROOT)));
                 }
 
-                return new Expression.Llamada(
+                return parseVentana(new Expression.Llamada(
                         referencia.calificador() == null
                                 ? referencia.nombre()
                                 : referencia.calificador() + "." + referencia.nombre(),
                         anidado(this::parseArgumentos)
-                );
+                ));
             }
         }
     }
@@ -1789,6 +2013,18 @@ public class Parser {
         expect("LPAREN");
 
         boolean distinto = avanzarSiDistinct();
+
+        if (funcion.equals("STRING_AGG")) {
+
+            Expression texto = anidado(this::parseExpresion);
+            expect("COMMA");
+            Expression separador = anidado(this::parseExpresion);
+            List<Order> orden = parseOrdenes();
+            expect("RPAREN");
+
+            return new Expression.Agregado(funcion, distinto, texto, separador, orden);
+        }
+
         Expression argumento = !distinto && funcion.equals("COUNT") && avanzarSi("STAR")
                 ? null
                 : anidado(this::parseExpresion);
@@ -1796,6 +2032,41 @@ public class Parser {
         expect("RPAREN");
 
         return new Expression.Agregado(funcion, distinto, argumento);
+    }
+
+
+    private List<Order> parseOrdenes() {
+
+        if (!avanzarSi("ORDER")) {
+            return List.of();
+        }
+
+        expect("BY");
+        return lista(this::parseOrden);
+    }
+
+
+    private Expression parseVentana(Expression funcion) {
+
+        if (!esPalabra("OVER") || !tokens.get(posicion + 1).getTipo().equals("LPAREN")) {
+            return funcion;
+        }
+
+        advance();
+        advance();
+        contar();
+
+        List<Expression> particion = List.of();
+
+        if (avanzarSiPalabra("PARTITION")) {
+            expect("BY");
+            particion = anidado(() -> lista(this::parseExpresion));
+        }
+
+        List<Order> orden = anidado(this::parseOrdenes);
+        expect("RPAREN");
+
+        return new Expression.Ventana(funcion, particion, orden);
     }
 
 

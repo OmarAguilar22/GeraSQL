@@ -4,6 +4,7 @@ import com.gerasql.parser.app.Select;
 import com.gerasql.parser.dto.Column;
 import com.gerasql.parser.dto.Expression;
 import com.gerasql.storage.Row;
+import com.gerasql.storage.StorageEngine;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -21,6 +22,9 @@ class Ambito {
         final String alias;
         final List<Column> columnas;
         List<Object> fila;
+
+        // Dónde está guardada; solo mientras se recorre una tabla
+        StorageEngine.Ubicacion ubicacion;
 
         Fuente(String alias, List<Column> columnas) {
             this.alias = alias;
@@ -66,7 +70,7 @@ class Ambito {
     // La variable FOUND: la cambian OPEN y FETCH, nadie más
     static final Column ENCONTRADO = new Column("FOUND", "BOOL");
 
-    private final Ambito padre;
+    final Ambito padre;
 
     // Parámetros, variables, NEW y OLD: sus valores no cambian durante una consulta
     private final boolean programa;

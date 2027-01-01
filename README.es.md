@@ -33,6 +33,8 @@ git clone https://github.com/OmarAguilar22/GeraSQL.git
 - [Registro de consultas](#registro-de-consultas)
 - [Copias de seguridad](#copias-de-seguridad)
 - [Conectarse desde otro equipo](#conectarse-desde-otro-equipo)
+- [Copias en otros servidores](#copias-en-otros-servidores)
+- [Programas hechos para PostgreSQL](#programas-hechos-para-postgresql)
 - [Usarlo desde Java](#usarlo-desde-java)
 - [Usarlo desde otros lenguajes](#usarlo-desde-otros-lenguajes)
 - [Límites](#límites)
@@ -366,6 +368,39 @@ EXPLAIN SELECT * FROM pedidos WHERE id = 10;
 - `EXPLAIN` muestra cómo se buscarán las filas y qué índices se usan.
 - Entre enteros la división es entera: `7 / 2` da 3 y `7 / 2.0` da 3.5.
 
+### Consultas avanzadas
+
+```sql
+WITH RECURSIVE equipo AS (
+    SELECT id, nombre, 0 AS nivel FROM empleados WHERE jefe IS NULL
+    UNION ALL
+    SELECT e.id, e.nombre, q.nivel + 1 FROM empleados e JOIN equipo q ON e.jefe = q.id
+)
+SELECT * FROM equipo ORDER BY nivel;
+
+SELECT c.nombre, u.total
+FROM clientes c
+CROSS JOIN LATERAL (SELECT total FROM pedidos WHERE cliente = c.id ORDER BY id DESC LIMIT 3) AS u;
+
+SELECT nombre, ROW_NUMBER() OVER (PARTITION BY ciudad ORDER BY total DESC) AS puesto FROM ventas;
+
+INSERT INTO visitas (pagina, n) VALUES ('inicio', 1)
+ON CONFLICT (pagina) DO UPDATE SET n = visitas.n + EXCLUDED.n;
+
+SELECT TO_CHAR(DATE_TRUNC('month', fecha), 'YYYY-MM') AS mes, STRING_AGG(nombre, ', ' ORDER BY nombre)
+FROM ventas GROUP BY DATE_TRUNC('month', fecha);
+```
+
+- **Subconsultas en `FROM`:** necesitan un nombre. Con `LATERAL` ven las tablas que van antes.
+- **`WITH`:** cada consulta se calcula una vez aunque se use varias, y ve a las anteriores. Con `RECURSIVE` se usa a sí misma, hasta 1 000 000 de filas. Con `UNION` en lugar de `UNION ALL`, un ciclo termina.
+- **`OVER`:** admite `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE` y los agregados, pero no `ROWS BETWEEN`. Para filtrar por su resultado, ponlo en una subconsulta.
+- **`ON CONFLICT`:** con `DO NOTHING` no hace falta indicar columnas. `DO UPDATE` necesita permiso de `SELECT` y `UPDATE`.
+- **`ILIKE`** es `LIKE` sin distinguir mayúsculas. No usa índices.
+- **`valor::TIPO`** es `CAST(valor AS TIPO)`.
+- **`TO_CHAR`** usa los patrones de PostgreSQL para fechas y números. Los meses y los días van en inglés.
+- **Repartir trabajo entre programas:** `SELECT ... LIMIT 1 FOR UPDATE SKIP LOCKED` toma la primera fila que nadie tiene bloqueada. Con `NOWAIT` falla en vez de esperar.
+- **Candados con número:** `pg_advisory_lock(7)`, `pg_try_advisory_lock(7)` y `pg_advisory_unlock(7)`, y los de `xact`, que se sueltan al terminar la transacción.
+
 ### Fechas y zonas horarias
 
 ```sql
@@ -627,6 +662,43 @@ Para una copia cifrada, cierra la base o detén el servicio y copia el archivo `
 
 La primera vez hay que confirmar que la huella coincide y escribir la clave de red. Copia esa clave por un medio seguro, como SSH o una memoria USB. Las dos quedan guardadas en `.gerasql-servidores`, en tu carpeta personal.
 
+## Copias en otros servidores
+
+Una copia sigue a otro servidor y admite solo consultas. Sirve para repartir las lecturas y para tener los datos en otro equipo.
+
+1. Prepara el segundo servidor como siempre. Su base no puede tener tablas: sus usuarios se cambian por los del principal.
+2. Junto a su llave crea el archivo `llave.replica` (en Linux, `/var/lib/gerasql/llave/llave.replica`), que solo pueda leer su usuario del sistema, con los datos de un administrador del principal:
+
+```
+PRIMARIO=192.168.0.10:5454
+HUELLA=AB:CD:...
+CLAVE_DE_RED=...
+USUARIO=ADMIN
+PASSWORD=...
+```
+
+3. Reinícialo. Copia todo y después recibe cada cambio, normalmente en menos de un segundo. Si se corta la conexión, vuelve a conectarse y recibe solo lo que cambió.
+
+- **Si se pierde el principal,** borra `llave.replica` en la copia y reiníciala: desde ese momento admite cambios. Hazlo tú: no hay relevo automático. Lo confirmado justo antes del fallo puede no haber llegado.
+- Quien tenga el archivo `llave.replica` puede leer todos los datos del principal.
+- El registro de consultas no se copia, y las tareas programadas solo se ejecutan en el principal.
+
+## Programas hechos para PostgreSQL
+
+GeraSQL también entiende el protocolo de PostgreSQL, así que se puede usar con librerías como `pg` de Node.js. Está apagado. Para encenderlo, arranca el servidor con la variable `GERASQL_POSTGRES=127.0.0.1:5432`:
+
+```js
+const pool = new Pool({ host: '127.0.0.1', port: 5432, user: 'admin', password, ssl: { rejectUnauthorized: false } });
+const { rows } = await pool.query('SELECT * FROM clientes WHERE id = $1', [7]);
+```
+
+- **Es menos seguro que el puerto normal:** va con TLS y contraseña, pero sin la clave de red. Además, `rejectUnauthorized: false` no comprueba con qué servidor hablas. Úsalo en el mismo equipo o en una red de confianza.
+- Los valores de `$1` viajan aparte del SQL: así no hay inyección.
+- Tras un error, una transacción solo admite `ROLLBACK`, como en PostgreSQL.
+- Los nombres entre comillas dobles no distinguen mayúsculas, y no pueden llevar espacios ni ser palabras reservadas.
+- No hay `SAVEPOINT`, `COPY`, listas (`ANY($1)`) ni cancelación de consultas. `information_schema` solo tiene `tables` y `columns`, y las tablas `pg_` están vacías. Un ORM puede necesitar algo de esto: pruébalo antes.
+- Está probado con `pg`. Los demás programas pueden funcionar, pero no se han probado.
+
 ## Usarlo desde Java
 
 Con el jar en el classpath. La base en un archivo:
@@ -723,7 +795,7 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Límites
 
-- El servidor admite 50 sesiones por red y otras 50 desde el propio equipo. Además, cada IP puede abrir 50 conexiones sin iniciar sesión, y recupera una por segundo. Iniciar sesión no gasta. En total caben 200 sin sesión: si llegan más, se cierran las más antiguas. Esto frena un ataque, pero no sustituye al firewall.
+- El servidor admite 50 sesiones por red y otras 50 desde el propio equipo. Además, cada IP puede abrir 50 conexiones sin iniciar sesión, y recupera una por segundo. Iniciar sesión no gasta. En total caben 200 sin sesión: si llegan más, se cierran las más antiguas. Esto frena un ataque, pero no sustituye al firewall. Para cambiar las 50 sesiones, arranca el servidor con la variable `GERASQL_CONEXIONES=200`.
 - Lo que devuelve una instrucción que cambia datos no puede pasar de 64 millones de caracteres. Un `SELECT` normal no tiene ese límite.
 - Un corte de luz puede perder las últimas anotaciones del registro de consultas, pero no los datos.
 - Las transacciones se reparten el trabajo por instrucciones: mientras una instrucción cambia filas, las de otras conexiones esperan a que acabe. Guardar en el disco no cuenta. Tampoco buscar las filas de un `UPDATE` o `DELETE` que recorre la tabla, salvo que su `WHERE` lleve una subconsulta o una función tuya.

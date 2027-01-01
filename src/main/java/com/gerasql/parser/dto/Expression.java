@@ -7,7 +7,11 @@ import java.util.List;
 public sealed interface Expression {
 
     // Integer, BigDecimal, Double, String, Boolean o null
-    record Literal(Object valor) implements Expression {
+    // parametro: el valor de un $1 del que solo se conoce el texto. Toma el tipo de lo que tenga al lado
+    record Literal(Object valor, boolean parametro) implements Expression {
+        public Literal(Object valor) {
+            this(valor, false);
+        }
     }
 
     // Columna o variable. calificador es la tabla, su alias, NEW u OLD; null si no se indicó
@@ -32,7 +36,16 @@ public sealed interface Expression {
     }
 
     // COUNT, SUM, AVG, MIN o MAX. argumento es null en COUNT(*)
-    record Agregado(String funcion, boolean distinto, Expression argumento) implements Expression {
+    record Agregado(
+            String funcion, boolean distinto, Expression argumento, Expression separador, List<Order> orden
+    ) implements Expression {
+        public Agregado(String funcion, boolean distinto, Expression argumento) {
+            this(funcion, distinto, argumento, null, List.of());
+        }
+    }
+
+    // funcion es una Llamada o un Agregado: ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)
+    record Ventana(Expression funcion, List<Expression> particion, List<Order> orden) implements Expression {
     }
 
     // CASE. operando es null si cada WHEN lleva su propia condición

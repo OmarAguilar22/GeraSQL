@@ -41,17 +41,20 @@ import com.gerasql.parser.app.SetZona;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Transaction;
 import com.gerasql.parser.app.Update;
+import com.gerasql.parser.dto.Expression;
 import com.gerasql.parser.dto.Privilege;
 import com.gerasql.parser.dto.SystemPrivilege;
 import com.gerasql.storage.Blob;
 import com.gerasql.storage.Credencial;
 import com.gerasql.storage.Json;
+import com.gerasql.storage.Page;
 import com.gerasql.storage.Pager;
 import com.gerasql.storage.Registro;
 import com.gerasql.storage.StorageEngine;
 import com.gerasql.storage.Tipos;
 import com.gerasql.storage.Transaccion;
 
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
@@ -146,6 +149,9 @@ public class Executor implements Conexion {
 
     private boolean cerrado;
 
+    // Sigue a otro servidor: solo cambia con lo que este le envía
+    private volatile boolean replica;
+
     public Executor(Path archivo) {
         this(archivo, null);
     }
@@ -156,11 +162,42 @@ public class Executor implements Conexion {
         registro = new Registro(archivo);
     }
 
+    private static final class Candado {
+
+        private final Transaccion titular;
+        private int veces;
+        private boolean deLaTransaccion;
+
+        private Candado(Transaccion titular) {
+            this.titular = titular;
+        }
+    }
+
+    private static final Set<String> QUE_ESCRIBEN = Set.of("NEXTVAL", "UPDATE", "PG_ADVISORY_LOCK", "PG_ADVISORY_XACT_LOCK",
+            "PG_TRY_ADVISORY_LOCK", "PG_TRY_ADVISORY_XACT_LOCK", "PG_ADVISORY_UNLOCK");
+
     public final class Sesion implements Conexion {
 
         private final String usuario;
         private Credencial credencial;
         private boolean enTransaccion;
+
+        // Los que tomó con pg_advisory_lock. Solo se tocan con el turno
+        private final Map<Long, Candado> candados = new HashMap<>();
+
+        private final Interprete.Candados pedirCandados = new Interprete.Candados() {
+
+            // shortcut: si la instrucción se repite por esperar otra fila, cuenta dos veces: pedirlo en un SELECT aparte
+            @Override
+            public boolean tomar(long clave, boolean deLaTransaccion, boolean esperar) {
+                return tomarCandado(clave, deLaTransaccion, esperar);
+            }
+
+            @Override
+            public boolean soltar(long clave) {
+                return soltarCandado(clave);
+            }
+        };
 
         // null hasta que la transacción escribe por primera vez
         private Motor propio;
@@ -171,6 +208,73 @@ public class Executor implements Conexion {
         private Sesion(String usuario, Credencial credencial) {
             this.usuario = usuario;
             this.credencial = credencial;
+        }
+
+        private boolean tomarCandado(long clave, boolean deLaTransaccion, boolean esperar) {
+
+            Candado candado = candados.get(clave);
+
+            if (candado == null) {
+
+                candado = new Candado(new Transaccion(bloqueos, false));
+
+                try {
+                    candado.titular.tomarCandado(clave);
+                } catch (Transaccion.Ocupado e) {
+                    if (esperar) {
+                        throw e;
+                    }
+                    return false;
+                }
+
+                candados.put(clave, candado);
+            }
+
+            candado.veces += deLaTransaccion ? 0 : 1;
+            candado.deLaTransaccion |= deLaTransaccion;
+
+            return true;
+        }
+
+        private boolean soltarCandado(long clave) {
+
+            Candado candado = candados.get(clave);
+
+            if (candado == null || candado.veces == 0) {
+                return false;
+            }
+
+            candado.veces--;
+            quitarCandados(false, false);
+
+            return true;
+        }
+
+        // finTransaccion: suelta los de la transacción. todos: al cerrar la sesión
+        private void soltarCandados(boolean finTransaccion, boolean todos) {
+
+            if (candados.isEmpty()) {
+                return;
+            }
+
+            turno.acquireUninterruptibly();
+
+            try {
+                quitarCandados(finTransaccion, todos);
+            } finally {
+                turno.release();
+            }
+        }
+
+        private void quitarCandados(boolean finTransaccion, boolean todos) {
+            candados.values().removeIf(candado -> {
+                candado.deLaTransaccion &= !finTransaccion;
+                boolean libre = todos || candado.veces == 0 && !candado.deLaTransaccion;
+                if (libre) {
+                    bloqueos.terminar(candado.titular);
+                }
+                return libre;
+            });
         }
 
         // Un SELECT entrega QueryResult.encabezadoJson y filaJson; lo demás, líneas con un texto en JSON
@@ -185,25 +289,35 @@ public class Executor implements Conexion {
 
         @Override
         public void execute(String sql, Consumer<String> salida) {
+            execute(sql, null, List.of(), salida);
+        }
+
+        // tokens: los de una de las instrucciones de sql, o null si es una sola. parametros: los valores de $1, $2...
+        void execute(String sql, List<Token> tokens, List<Expression.Literal> parametros, Consumer<String> salida) {
 
             Instant momento = Instant.now();
             long inicio = System.nanoTime();
             String error = null;
 
             try {
-                procesar(sql, salida);
+                procesar(sql, tokens, parametros, salida);
             } catch (RuntimeException | Error e) {
                 error = String.valueOf(e.getMessage());
                 throw e;
             } finally {
+                if (!enTransaccion) {
+                    soltarCandados(true, false);
+                }
                 registro.anotar(momento, usuario, System.nanoTime() - inicio, error, sql);
             }
         }
 
-        private void procesar(String sql, Consumer<String> destino) {
+        private void procesar(
+                String sql, List<Token> yaLeidos, List<Expression.Literal> parametros, Consumer<String> destino
+        ) {
 
-            List<Token> tokens = Lexer.analizar(sql);
-            Statement stmt = new Parser(tokens).parse();
+            List<Token> tokens = yaLeidos == null ? Lexer.analizar(sql) : yaLeidos;
+            Statement stmt = new Parser(tokens, parametros).parse();
             Consumer<String> salida = json && !devuelveFilas(stmt)
                     ? parte -> destino.accept(Json.cadena(parte) + "\n") : destino;
 
@@ -215,7 +329,7 @@ public class Executor implements Conexion {
 
             // COMMIT y ROLLBACK sí: terminan ya
             if (transaccion != null && transaccion.isVencida() && !(stmt instanceof Transaction)) {
-                close();
+                abandonar();
                 throw new IllegalStateException("La transacción duraba demasiado y otros la esperaban: se revirtió");
             }
 
@@ -224,10 +338,14 @@ public class Executor implements Conexion {
                 comprobarActual(alter);
             }
 
-            // Un SELECT con NEXTVAL también escribe
+            // Un SELECT con NEXTVAL, un candado o un FOR UPDATE dentro también escribe
             boolean consulta = (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export
                     || stmt instanceof Show)
-                    && tokens.stream().noneMatch(t -> t.getValor().equalsIgnoreCase("NEXTVAL"));
+                    && tokens.stream().noneMatch(t -> !t.getTipo().equals("STRING") && QUE_ESCRIBEN.contains(t.getValor().toUpperCase(Locale.ROOT)));
+
+            if (replica && !consulta && !(stmt instanceof Transaction)) {
+                throw new IllegalStateException("Este servidor es una copia de otro y solo admite consultas");
+            }
 
             // Hasta que cambie algo, una transacción lee como los demás: lo último confirmado
             if (propio == null && consulta) {
@@ -262,6 +380,18 @@ public class Executor implements Conexion {
 
             if (propia && !credencial.acepta(usuario, alter.actual().toCharArray())) {
                 throw new SecurityException("La contraseña actual no es correcta");
+            }
+        }
+
+        void exigirAdmin() {
+            try (Pager.Instantanea foto = pager.instantanea()) {
+
+                Catalog leido = lectura(foto).catalog();
+                comprobarVigente(leido);
+
+                if (!leido.buscarUsuario(usuario).isAdmin()) {
+                    throw new SecurityException("Solo un administrador puede copiar la base");
+                }
             }
         }
 
@@ -315,6 +445,7 @@ public class Executor implements Conexion {
                                     pageId -> escritura.cambioDesde(pageId, adelantado.commit()));
                         }
 
+                        interprete.setCandados(pedirCandados);
                         ejecutarInstruccion(stmt, sql, salida);
 
                         if (solo && !enTransaccion) {
@@ -345,6 +476,7 @@ public class Executor implements Conexion {
                     } finally {
 
                         interprete.setAdelanto(null, null);
+                        interprete.setCandados(null);
                         confirmarSecuencias();
 
                         // Si no hizo nada, como cuando le falta permiso, no debe detener a quien cambie tablas
@@ -593,6 +725,14 @@ public class Executor implements Conexion {
         // Una transacción sin confirmar se pierde
         @Override
         public void close() {
+            try {
+                abandonar();
+            } finally {
+                soltarCandados(true, true);
+            }
+        }
+
+        private void abandonar() {
 
             if (!enTransaccion) {
                 return;
@@ -775,6 +915,74 @@ public class Executor implements Conexion {
         registro.abrir(llaves);
     }
 
+    // Falla si tiene algo que se perdería
+    void vaciarParaReplica() {
+
+        if (catalog.getSchemas().values().stream().anyMatch(tabla -> !tabla.getTableName().startsWith("SYS_"))) {
+            throw new IllegalStateException("Esta base ya tiene tablas y se perderían: para copiar otra, prepara una nueva");
+        }
+
+        registro.vaciar();
+    }
+
+    void setReplica() {
+        replica = true;
+    }
+
+    Pager getPager() {
+        return pager;
+    }
+
+    byte[] huellas() {
+        try (Pager.Instantanea foto = pager.instantanea()) {
+            return foto.huellas();
+        }
+    }
+
+    // Lo que envía Replica.enviar: una transacción entera, o nada si solo avisa de que sigue ahí
+    void copiar(DataInputStream entrada) throws IOException {
+
+        int paginas = entrada.readInt();
+        boolean cambioCatalogo = entrada.readBoolean();
+
+        if (paginas == 0) {
+            return;
+        }
+
+        tomarTurno();
+
+        try {
+
+            for (int i = 0; i < paginas; i++) {
+
+                int pageId = entrada.readInt();
+                byte[] bytes = new byte[Page.SIZE];
+                entrada.readFully(bytes);
+
+                pager.getPrincipal().reemplazar(pageId, bytes);
+                pager.aliviar();
+            }
+
+            if (cambioCatalogo) {
+                pager.catalogoCambiado();
+            }
+
+            pager.confirmar(pager.commit());
+
+            if (cambioCatalogo) {
+                catalog.cargar();
+                motor.version = pager.versionCatalogo();
+                usarLlaves();
+            }
+
+        } catch (IOException | RuntimeException e) {
+            pager.rollback();
+            throw e;
+        } finally {
+            turno.release();
+        }
+    }
+
     private void confirmarTodo() {
         escribirTodo();
         pager.confirmar(pager.ultimoCommit());
@@ -901,7 +1109,7 @@ public class Executor implements Conexion {
         try (Pager.Instantanea foto = pager.instantanea()) {
             Catalog leido = lectura(foto).catalog();
             credencial = leido.existeUsuario(usuario) ? leido.buscarUsuario(usuario).getCredencial() : IMPOSIBLE;
-            sinRanura = ranura.equals(Pager.SERVIDOR) && leido.existeUsuario(usuario)
+            sinRanura = !replica && ranura.equals(Pager.SERVIDOR) && leido.existeUsuario(usuario)
                     && leido.buscarUsuario(usuario).isAdmin() && pager.ranura(usuario) == null;
         }
 
@@ -1063,7 +1271,7 @@ public class Executor implements Conexion {
     // Los que necesitan algo que otra transacción tiene bloqueado quedan para después. Devuelve cuántos ejecutó
     public int ejecutarJobs(Instant ahora) {
 
-        if (jobs == null || !turno.tryAcquire()) {
+        if (jobs == null || replica || !turno.tryAcquire()) {
             return 0;
         }
 
@@ -1343,6 +1551,9 @@ public class Executor implements Conexion {
 
             case CreateTable create -> {
                 Rutinas.impedirSistema(create.tableName());
+                if (create.siNoExiste() && catalog.existeTabla(create.tableName())) {
+                    return "Ya existe la tabla " + create.tableName();
+                }
                 restricciones.crearTabla(create, actual);
                 return "Tabla creada: " + create.tableName();
             }
