@@ -1,6 +1,7 @@
 package com.gerasql.interprete;
 
 import com.gerasql.catalog.Catalog;
+import com.gerasql.catalog.Check;
 import com.gerasql.catalog.ForeignKey;
 import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
@@ -18,6 +19,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Consumer;
 
 // Tablas, claves e índices. Si algo falla, quien llama debe deshacer la instrucción
 public class Restricciones {
@@ -58,6 +60,8 @@ public class Restricciones {
 
         // Las claves foráneas al final: pueden apuntar a la PRIMARY KEY de la misma tabla
         create.restricciones().stream().filter(Constraint.Index.class::isInstance)
+                .forEach(r -> agregar(schema, r, usuario));
+        create.restricciones().stream().filter(Constraint.Check.class::isInstance)
                 .forEach(r -> agregar(schema, r, usuario));
         create.restricciones().stream().filter(Constraint.ForeignKey.class::isInstance)
                 .forEach(r -> agregar(schema, r, usuario));
@@ -135,6 +139,12 @@ public class Restricciones {
         switch (restriccion) {
             case Constraint.Index indice -> agregarIndice(schema, indice);
             case Constraint.ForeignKey foranea -> agregarForanea(schema, foranea, usuario);
+            case Constraint.Check check -> agregarCheck(schema, check);
+            case Constraint.QuitarCheck quitar -> {
+                if (!schema.getChecks().removeIf(c -> c.nombre().equalsIgnoreCase(quitar.nombre()))) {
+                    throw new IllegalArgumentException("No existe el CHECK " + quitar.nombre() + " en " + schema.getTableName());
+                }
+            }
             case Constraint.NoNula noNula -> cambiarNoNula(schema, noNula);
             case Constraint.Tipo cambio -> cambiarTipo(schema, cambio);
             case Constraint.Nombre cambio -> renombrar(schema, cambio);
@@ -142,6 +152,46 @@ public class Restricciones {
         }
 
         catalog.guardar();
+    }
+
+    private void agregarCheck(TableSchema schema, Constraint.Check definicion) {
+
+        String nombre = definicion.nombre();
+
+        for (int n = 1; nombre == null; n++) {
+            nombre = tieneCheck(schema, "CHECK_" + n) ? null : "CHECK_" + n;
+        }
+
+        if (tieneCheck(schema, nombre)) {
+            throw new IllegalArgumentException("El CHECK " + nombre + " ya existe en " + schema.getTableName());
+        }
+
+        Check check = new Check(nombre.toUpperCase(Locale.ROOT), definicion.expresion());
+
+        interprete.comprobarCheck(schema, check);
+        schema.getChecks().add(check);
+        comprobarFilas(schema);
+    }
+
+    private static boolean tieneCheck(TableSchema schema, String nombre) {
+        return schema.getChecks().stream().anyMatch(c -> c.nombre().equalsIgnoreCase(nombre));
+    }
+
+    private void comprobarFilas(TableSchema schema) {
+        Consumer<List<Object>> checks = interprete.checks(schema);
+        storage.recorrer(schema).forEach(u -> checks.accept(u.fila().getValores()));
+    }
+
+    // Tras cambiar las columnas: un CHECK guarda sus nombres
+    private void comprobarChecks(TableSchema schema) {
+        for (Check check : schema.getChecks()) {
+            try {
+                interprete.comprobarCheck(schema, check);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Lo impide el CHECK " + check.nombre() + " (" + check.expresion()
+                        + "). Quítalo antes con ALTER TABLE " + schema.getTableName() + " DROP CONSTRAINT " + check.nombre(), e);
+            }
+        }
     }
 
     private void cambiarNoNula(TableSchema schema, Constraint.NoNula cambio) {
@@ -169,6 +219,8 @@ public class Restricciones {
         Column nueva = new Column(vieja.getNombre(), cambio.tipo(), vieja.getDefecto());
 
         storage.cambiarTipo(schema, k, nueva, valor -> interprete.convertido(nueva, valor));
+        comprobarChecks(schema);
+        comprobarFilas(schema);
 
         for (TableSchema tabla : catalog.getSchemas().values()) {
             for (ForeignKey foranea : tabla.getForaneas()) {
@@ -191,6 +243,7 @@ public class Restricciones {
 
         schema.cambiarColumna(k, serial ? Column.serial(tabla, cambio.nuevo(), vieja.getDeclaracion())
                 : new Column(cambio.nuevo(), vieja.getDeclaracion(), vieja.getDefecto()));
+        comprobarChecks(schema);
 
         String antes = Column.secuencia(tabla, vieja.getNombre());
         String despues = Column.secuencia(tabla, cambio.nuevo());
@@ -393,6 +446,7 @@ public class Restricciones {
         }
 
         storage.quitarColumna(schema, k);
+        comprobarChecks(schema);
         comprobarIndicesDeForaneas();
         catalog.guardar();
 

@@ -41,6 +41,7 @@ import com.gerasql.parser.app.SetZona;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Transaction;
 import com.gerasql.parser.app.Update;
+import com.gerasql.parser.dto.Privilege;
 import com.gerasql.parser.dto.SystemPrivilege;
 import com.gerasql.storage.Blob;
 import com.gerasql.storage.Credencial;
@@ -1262,7 +1263,13 @@ public class Executor implements Conexion {
                 }
             }
 
-            case Grant grant -> exigirTabla(actual, grant.tableName());
+            case Grant grant -> {
+                if (!grant.privilegios().contains(Privilege.EXECUTE)) {
+                    exigirTabla(actual, grant.tableName());
+                } else {
+                    exigirDueno(actual, catalog.duenoDe(grant.tableName()), grant.tableName());
+                }
+            }
 
             default -> {
                 if (!actual.isAdmin()) {
@@ -1404,7 +1411,10 @@ public class Executor implements Conexion {
                     case "INDEX" -> restricciones.eliminarIndice(drop.nombre());
                     case "SEQUENCE" -> secuencias().eliminar(drop.nombre());
                     case "JOB" -> jobs.eliminar(drop.nombre());
-                    default -> rutinas.eliminar(drop);
+                    default -> {
+                        rutinas.eliminar(drop);
+                        catalog.olvidarEjecucion(drop.nombre());
+                    }
                 }
 
                 return drop.tipo() + " eliminado: " + drop.nombre();
@@ -1466,7 +1476,13 @@ public class Executor implements Conexion {
                 }
 
                 String nombre = normalizar(grant.usuario());
-                catalog.buscarTabla(grant.tableName());
+
+                if (!grant.privilegios().contains(Privilege.EXECUTE)) {
+                    catalog.buscarTabla(grant.tableName());
+                } else if (!rutinas.existe(grant.tableName())) {
+                    throw new IllegalArgumentException("No existe el programa " + grant.tableName());
+                }
+
                 catalog.cambiarPrivilegios(nombre, grant.conceder(), grant.privilegios(), grant.tableName());
                 return (grant.conceder() ? "Permisos concedidos a: " : "Permisos revocados a: ") + nombre;
             }

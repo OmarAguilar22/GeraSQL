@@ -278,7 +278,7 @@ Las funciones, los procedimientos, los triggers y los bloques se analizan con el
 - **Se guarda el texto**, en la tabla `SYS_OBJETOS`. Se vuelve a analizar al abrir la base.
 - **Un bloque anónimo** no se guarda: se analiza, se ejecuta y se olvida.
 - **Si falla a la mitad**, se deshace todo lo que hizo.
-- **Los permisos** de un programa guardado son los que tienen en común quien lo llama y su dueño.
+- **Los permisos** de un programa guardado son los que tienen en común quien lo llama y su dueño. Con `GRANT EXECUTE`, a quien lo llama le basta con los del dueño.
 
 **Código:** `interprete/Rutinas.java`, `interprete/Ambito.java` e `interprete/Interprete.java`.
 
