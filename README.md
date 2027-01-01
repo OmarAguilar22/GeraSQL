@@ -261,6 +261,20 @@ UPDATE archivo SET nombre = (SELECT UPPER(p.nombre) FROM productos p WHERE p.id 
 - **`UPDATE`** accepts a `SELECT` in parentheses in `SET` and in `WHERE`. In `SET` it must return a single column and at most one row. If it finds none, it stores `NULL`: the `WHERE` in the example prevents that.
 - You need `SELECT` permission on the tables that are read.
 
+### Getting back what was inserted
+
+```sql
+INSERT INTO clientes (nombre) VALUES ('Ana'), ('Luis') RETURNING id;
+```
+
+- `RETURNING` gives back each row as it was stored, with its `id` and whatever triggers changed. `RETURNING *` gives all the columns.
+- You need `SELECT` permission on the table.
+- It cannot be used inside a program.
+
+### Listing the tables
+
+`SHOW COLUMNS` shows the columns of every table you can read: type, whether they accept `NULL`, default value and position in the primary key.
+
 ### Schemas
 
 ```sql
@@ -282,11 +296,19 @@ SELECT c.nombre, p.id FROM clientes c FULL JOIN pedidos p ON p.cliente = c.id;
 SELECT nombre FROM clientes WHERE id IN (SELECT cliente FROM pedidos WHERE total > 100);
 SELECT nombre FROM clientes c WHERE NOT EXISTS (SELECT id FROM pedidos p WHERE p.cliente = c.id);
 SELECT nombre FROM clientes WHERE nombre LIKE 'Jos%' ORDER BY nombre COLLATE 'es';
+SELECT nombre, CASE WHEN precio >= 1000 THEN 'caro' ELSE 'barato' END AS gama FROM productos WHERE precio BETWEEN 10 AND 5000;
+SELECT DISTINCT cliente FROM pedidos ORDER BY cliente;
+SELECT COUNT(DISTINCT cliente) FROM pedidos;
+SELECT nombre FROM clientes UNION SELECT nombre FROM productos ORDER BY nombre LIMIT 10;
 EXPLAIN SELECT * FROM pedidos WHERE id = 10;
 ```
 
 - `JOIN`, `LEFT JOIN`, `RIGHT JOIN` and `FULL JOIN`.
 - In `LIKE`, `%` is any text and `_` is one character. A `\` before them removes that meaning. It is case and accent sensitive.
+- `BETWEEN` includes both ends.
+- **`CASE`** also accepts `CASE column WHEN value THEN ...`. Without `ELSE`, anything that doesn't match gives `NULL`. All branches must give the same type, or numbers.
+- **`DISTINCT`** removes repeated rows. With it, `ORDER BY` can only use what is in the `SELECT`. It also works in `COUNT`, `SUM` and `AVG`.
+- **`UNION`** joins several `SELECT`s and removes repeated rows; `UNION ALL` keeps them. They must have the same columns, with compatible types. Names come from the first one, and `ORDER BY` and `LIMIT` apply to the whole.
 - `COLLATE 'es'` sorts by the rules of a language.
 - `EXPLAIN` shows how rows will be found and which indexes are used.
 - Division between integers is integer division: `7 / 2` is 3 and `7 / 2.0` is 3.5.
@@ -593,7 +615,7 @@ with gerasql.conectar(host='192.168.0.10', port=5454,
 - **Values go separately, with `?`.** The connector escapes them and prevents SQL injection. In Node.js they are written inside the query: ``db.query`... WHERE cliente = ${nombre}` ``.
 - **Types are kept** in almost all of them: an `INT` arrives as a number and `NULL` as the language's null. `DECIMAL` and dates arrive as text, so no digits are lost. In C and C++ everything arrives as text, except `NULL` and the bytes of a `BLOB`.
 - **Each connection handles one query at a time.**
-- They are not JDBC or ODBC drivers: they don't work with programs that require them, such as DBeaver.
+- **The Java one includes a JDBC driver.** There is no ODBC driver.
 
 ### Writing another connector
 
@@ -610,7 +632,9 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 - A transaction must fit in memory.
 - Opening the database reads the whole file to verify it.
 - `LIKE` scans the whole table. JSON columns cannot be indexed.
-- There is no `INSERT ... RETURNING`, `UNION`, `CASE`, `BETWEEN`, `DISTINCT` or JDBC driver.
+- `RETURNING` only exists in `INSERT`, not in `UPDATE` or `DELETE`.
+- In a `UNION`, the `SELECT`s cannot go in parentheses.
+- If a column is called `case` or `distinct`, write its table in front when you query it: `tabla.case`.
 
 ## Development
 

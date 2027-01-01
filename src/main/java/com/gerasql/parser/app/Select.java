@@ -6,17 +6,28 @@ import com.gerasql.parser.dto.Order;
 import java.util.List;
 
 // where, having, limite y desplazamiento son null si no se indicaron.
+// Con uniones, orden, limite y desplazamiento son los del conjunto.
 // columnas vacía equivale a "*"; tablas vacía es un SELECT sin FROM
 public record Select(
+        boolean distinto,
         List<Columna> columnas,
         List<Tabla> tablas,
         Expression where,
         List<Expression> grupo,
         Expression having,
+        List<Union> uniones,
         List<Order> orden,
         Expression limite,
         Expression desplazamiento
 ) implements Statement {
+
+    // todas: UNION ALL, que no quita las repetidas
+    public record Union(boolean todas, Select select) {
+    }
+
+    public Select conjunto(List<Union> uniones, List<Order> orden, Expression limite, Expression desplazamiento) {
+        return new Select(distinto, columnas, tablas, where, grupo, having, uniones, orden, limite, desplazamiento);
+    }
 
     // alias es null si no se indicó
     public record Columna(Expression expresion, String alias) {

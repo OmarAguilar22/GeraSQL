@@ -15,11 +15,18 @@ public class Insert implements Statement {
     private final List<List<Expression>> valores;
     private final Select select;
 
-    public Insert(String tableName, List<String> columnas, List<List<Expression>> valores, Select select) {
+    // Lo que pide RETURNING: null si no lleva, vacía si es *
+    private final List<Select.Columna> devolver;
+
+    public Insert(
+            String tableName, List<String> columnas, List<List<Expression>> valores, Select select,
+            List<Select.Columna> devolver
+    ) {
         this.tableName = tableName;
         this.columnas = columnas;
         this.valores = valores;
         this.select = select;
+        this.devolver = devolver;
     }
 
     public String getTableName() {
@@ -36,6 +43,10 @@ public class Insert implements Statement {
 
     public Select getSelect() {
         return select;
+    }
+
+    public List<Select.Columna> getDevolver() {
+        return devolver;
     }
 
     @Override

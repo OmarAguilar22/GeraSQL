@@ -259,7 +259,7 @@ Lo que necesita un conector. Los enteros son de 4 bytes, *big-endian*, y un **me
 
 Una **respuesta** son cero o más partes (byte `0` y un mensaje) y un final: byte `1` si fue bien o `2` si falló, un byte que indica si hay una transacción abierta, y un mensaje con el error. Las partes se juntan y se leen por líneas, cada una en JSON:
 
-- Un `SELECT` empieza por las columnas, `[["id","INT"],["nombre","TEXT"]]`, y sigue con una lista por fila, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` y `NULL` llegan como tales. Lo demás es texto, también `DECIMAL`, para no perder dígitos.
+- Un `SELECT`, un `INSERT ... RETURNING` o un `SHOW COLUMNS` empieza por las columnas, `[["id","INT"],["nombre","TEXT"]]`, y sigue con una lista por fila, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` y `NULL` llegan como tales. Lo demás es texto, también `DECIMAL`, para no perder dígitos.
 - Lo demás son cadenas con el mensaje del servidor, `"Registros actualizados: 3"`.
 
 ## 10. Programas
@@ -339,7 +339,7 @@ Cuenta otra vez las filas: no falta ninguna.
 
 Las pruebas de `src/test` también enseñan: muestran qué debe pasar en cada caso, y qué debe fallar.
 
-**Ideas para tu primer cambio**, de menos a más difícil: una función `TRIM`, `BETWEEN`, `SELECT DISTINCT` y `UNION`.
+**Ideas para tu primer cambio**, de menos a más difícil: una función `TRIM`, una función `NULLIF`, `UPDATE ... RETURNING` y `EXCEPT`.
 
 ## 13. Glosario
 

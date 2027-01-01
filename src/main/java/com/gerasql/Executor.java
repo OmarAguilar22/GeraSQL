@@ -32,6 +32,7 @@ import com.gerasql.parser.app.Insert;
 import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Secuencia;
 import com.gerasql.parser.app.Select;
+import com.gerasql.parser.app.ShowColumns;
 import com.gerasql.parser.app.SetZona;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Transaction;
@@ -163,7 +164,7 @@ public class Executor implements Conexion {
 
             List<Token> tokens = Lexer.analizar(sql);
             Statement stmt = new Parser(tokens).parse();
-            Consumer<String> salida = json && !(stmt instanceof Select)
+            Consumer<String> salida = json && !devuelveFilas(stmt)
                     ? parte -> destino.accept(Json.cadena(parte) + "\n") : destino;
 
             if (stmt instanceof SetZona cambio) {
@@ -173,7 +174,8 @@ public class Executor implements Conexion {
             }
 
             // Un SELECT con NEXTVAL también escribe
-            boolean consulta = (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export)
+            boolean consulta = (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export
+                    || stmt instanceof ShowColumns)
                     && tokens.stream().noneMatch(t -> t.getValor().equalsIgnoreCase("NEXTVAL"));
 
             if (!enTransaccion && consulta) {
@@ -724,6 +726,9 @@ public class Executor implements Conexion {
             case Explain explain -> {
             }
 
+            case ShowColumns columnas -> {
+            }
+
             case Export export -> {
             }
 
@@ -832,8 +837,13 @@ public class Executor implements Conexion {
         }
     }
 
+    private static boolean devuelveFilas(Statement stmt) {
+        return stmt instanceof Select || stmt instanceof ShowColumns
+                || stmt instanceof Insert insert && insert.getDevolver() != null;
+    }
+
     private void ejecutar(Statement stmt, String sql, Consumer<String> salida) {
-        if (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Insert || stmt instanceof Update
+        if (devuelveFilas(stmt) || stmt instanceof Explain || stmt instanceof Insert || stmt instanceof Update
                 || stmt instanceof Delete || stmt instanceof Call || stmt instanceof Bloque) {
             interprete.ejecutar(stmt, catalog.buscarUsuario(sesion.usuario), sesion.zona, sesion.json, salida);
         } else if (stmt instanceof Export) {

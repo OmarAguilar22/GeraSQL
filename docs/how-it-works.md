@@ -259,7 +259,7 @@ What a connector needs. Integers are 4 bytes, big-endian, and a **message** is i
 
 A **response** is zero or more parts (byte `0` and a message) and an ending: byte `1` if it succeeded or `2` if it failed, one byte telling whether a transaction is open, and a message with the error. The parts are joined and read line by line, each one in JSON:
 
-- A `SELECT` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
+- A `SELECT`, an `INSERT ... RETURNING` or a `SHOW COLUMNS` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
 - Everything else is strings with the server's message, `"Registros actualizados: 3"`.
 
 ## 10. Programs
@@ -339,7 +339,7 @@ Count the rows again: none are missing.
 
 The tests in `src/test` also teach: they show what must happen in each case, and what must fail.
 
-**Ideas for your first change**, from easier to harder: a `TRIM` function, `BETWEEN`, `SELECT DISTINCT` and `UNION`.
+**Ideas for your first change**, from easier to harder: a `TRIM` function, a `NULLIF` function, `UPDATE ... RETURNING` and `EXCEPT`.
 
 ## 13. Glossary
 
