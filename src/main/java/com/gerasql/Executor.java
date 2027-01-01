@@ -35,6 +35,7 @@ import com.gerasql.parser.app.Modificacion;
 import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Secuencia;
 import com.gerasql.parser.app.Select;
+import com.gerasql.parser.app.SelectParaCambiar;
 import com.gerasql.parser.app.Show;
 import com.gerasql.parser.app.SetZona;
 import com.gerasql.parser.app.Statement;
@@ -48,6 +49,7 @@ import com.gerasql.storage.Pager;
 import com.gerasql.storage.Registro;
 import com.gerasql.storage.StorageEngine;
 import com.gerasql.storage.Tipos;
+import com.gerasql.storage.Transaccion;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -56,8 +58,10 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -73,7 +77,9 @@ public class Executor implements Conexion {
 
     private final Pager pager;
 
-    // Se asignan al iniciar sesión: antes, las páginas no se pueden descifrar
+    // Se asignan al iniciar sesión: antes, las páginas no se pueden descifrar. Son las del motor en uso: las de la
+    // transacción mientras tiene el turno, y si no las del principal
+    private Pager.Escritura escritura;
     private Catalog catalog;
     private StorageEngine storage;
     private Rutinas rutinas;
@@ -81,16 +87,33 @@ public class Executor implements Conexion {
     private Restricciones restricciones;
     private Jobs jobs;
 
+    private Motor motor;
+    private Motor principal;
+
+    // De transacciones que ya terminaron. Crear uno obliga a leer el catálogo y las rutinas
+    private final Deque<Motor> libres = new ArrayDeque<>();
+
+    private static final int MAX_LIBRES = 8;
+
+    private final Transaccion.Bloqueos bloqueos = new Transaccion.Bloqueos();
+    private final Map<Integer, Map<Integer, Integer>> espacioLibre = new HashMap<>();
+
+    // Aumenta cuando pueden cambiar las funciones, procedimientos o triggers
+    private long versionRutinas;
+
     // Con qué ranura y contraseña se descifró el archivo
     private String ranura;
     private char[] clave;
 
     // Para escribir. Leer no lo necesita: cada consulta ve una foto de lo confirmado.
-    // shortcut: solo escribe una sesión a la vez, y una transacción abierta tiene el turno hasta terminar.
-    // Usar bloqueos por fila cuando quienes escriben esperen demasiado
+    // Lo tiene quien ejecuta una instrucción que escribe. Entre una y otra, una transacción lo suelta y solo conserva
+    // bloqueadas las filas que cambió, salvo que sea exclusiva
+    // shortcut: las instrucciones que escriben van de una en una, usar varias a la vez cuando un procesador no baste
     private final Semaphore turno = new Semaphore(1, true);
 
     private static final int ESPERA_TURNO = 10;
+
+    private static final String OCUPADA = "La base está ocupada con la transacción de otro usuario: inténtalo de nuevo";
 
     // La que tiene el turno
     private Sesion sesion;
@@ -128,6 +151,10 @@ public class Executor implements Conexion {
         private final String usuario;
         private Credencial credencial;
         private boolean enTransaccion;
+
+        // null hasta que la transacción escribe por primera vez
+        private Motor propio;
+        private Transaccion transaccion;
         private ZoneId zona = ZoneId.systemDefault();
         private boolean json;
 
@@ -181,36 +208,16 @@ public class Executor implements Conexion {
                     || stmt instanceof Show)
                     && tokens.stream().noneMatch(t -> t.getValor().equalsIgnoreCase("NEXTVAL"));
 
-            if (!enTransaccion && consulta) {
+            // Hasta que cambie algo, una transacción lee como los demás: lo último confirmado
+            if (propio == null && consulta) {
                 leer(stmt, salida);
                 return;
             }
 
             // Lo que no es una consulta solo se da por hecho cuando está en el disco
             StringBuilder resultado = new StringBuilder();
-            long commit;
-
-            if (!enTransaccion) {
-                tomarTurno();
-            }
-
-            sesion = this;
-
-            try {
-
-                comprobarVigente(catalog);
-                ejecutarInstruccion(stmt, sql, consulta ? salida : resultado::append);
-
-                // Cambiar la propia contraseña no cierra la sesión
-                if (stmt instanceof AlterUser alter && normalizar(alter.nombre()).equals(usuario)) {
-                    credencial = catalog.buscarUsuario(usuario).getCredencial();
-                }
-
-                commit = pager.ultimoCommit();
-
-            } finally {
-                soltarTurno();
-            }
+            long commit = stmt instanceof Transaction t ? transaccion(t.tipo(), resultado)
+                    : escribir(stmt, sql, consulta ? salida : resultado::append, () -> resultado.setLength(0));
 
             if (!enTransaccion) {
                 pager.confirmar(commit);
@@ -218,6 +225,239 @@ public class Executor implements Conexion {
 
             if (!consulta) {
                 salida.accept(resultado.toString());
+            }
+        }
+
+        private boolean isExclusiva() {
+            return transaccion != null && transaccion.isExclusiva();
+        }
+
+        // Si otra transacción tiene bloqueado algo que necesita, deshace la instrucción, espera y vuelve a empezar.
+        // Devuelve el commit que hay que confirmar
+        private long escribir(Statement stmt, String sql, Consumer<String> salida, Runnable repetir) {
+
+            long limite = System.nanoTime() + TimeUnit.SECONDS.toNanos(ESPERA_TURNO);
+            Transaccion suelta = new Transaccion(bloqueos, true);
+            boolean solo = !soloCambiaFilas(stmt);
+            boolean puerta = false;
+
+            try {
+
+                while (true) {
+
+                    Transaccion actual = null;
+                    Set<Transaccion> titulares;
+
+                    if (!isExclusiva()) {
+                        tomarTurno();
+                    }
+
+                    sesion = this;
+
+                    try {
+
+                        actual = preparar(suelta);
+                        comprobarVigente(catalog);
+
+                        if (!actual.isExclusiva() && (solo || actual.isNecesitaExclusiva())) {
+                            puerta = true;
+                            bloqueos.exigirSolo(actual);
+                            actual.hacerExclusiva();
+                        }
+
+                        ejecutarInstruccion(stmt, sql, salida);
+
+                        if (solo && !enTransaccion) {
+                            cambiaronRutinas();
+                        }
+
+                        // Cambiar la propia contraseña no cierra la sesión
+                        if (stmt instanceof AlterUser alter && normalizar(alter.nombre()).equals(usuario)) {
+                            credencial = catalog.buscarUsuario(usuario).getCredencial();
+                        }
+
+                        return pager.ultimoCommit();
+
+                    } catch (Transaccion.Ocupado e) {
+
+                        titulares = e.getTitulares();
+
+                        if (actual != null && bloqueos.seBloquean(actual, titulares)) {
+                            terminar(false);
+                            throw new IllegalStateException("Dos transacciones se esperaban una a la otra."
+                                    + " La transacción se revirtió: vuelve a intentarla");
+                        }
+
+                        if (actual != null) {
+                            bloqueos.anotarEspera(actual, titulares);
+                        }
+
+                    } finally {
+
+                        confirmarSecuencias();
+                        usar(principal);
+
+                        if (!isExclusiva()) {
+                            turno.release();
+                        }
+                    }
+
+                    repetir.run();
+
+                    try {
+                        if (!bloqueos.esperar(titulares, limite)) {
+                            throw new IllegalStateException(OCUPADA);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Operación interrumpida", e);
+                    } finally {
+                        if (actual != null) {
+                            bloqueos.anotarEspera(actual, Set.of());
+                        }
+                    }
+                }
+
+            } finally {
+                if (puerta) {
+                    bloqueos.quitarPuerta();
+                }
+            }
+        }
+
+        // Pone en uso el motor que corresponde, al día con lo último confirmado
+        private Transaccion preparar(Transaccion suelta) {
+
+            if (!enTransaccion) {
+                usar(principal);
+                ponerAlDia();
+                storage.setTransaccion(suelta);
+                return suelta;
+            }
+
+            if (propio == null) {
+
+                Transaccion nueva = new Transaccion(bloqueos, false);
+                bloqueos.abrir(nueva);
+                transaccion = nueva;
+                propio = libres.isEmpty() ? new Motor(pager.nuevaEscritura()) : libres.pop();
+                propio.storage.setTransaccion(nueva);
+            }
+
+            usar(propio);
+
+            if (!escritura.isObsoleta()) {
+                ponerAlDia();
+                return transaccion;
+            }
+
+            try {
+
+                escritura.vaciar();
+                storage.revertida();
+                catalog.cargar();
+                propio.version = pager.versionCatalogo();
+                storage.reaplicar();
+                catalog.escribirCambios();
+
+                return transaccion;
+
+            } catch (RuntimeException e) {
+                terminar(false);
+                throw new IllegalStateException(e.getMessage() + ". La transacción se revirtió", e);
+            }
+        }
+
+        // Al acabar la transacción. Hay que tener el turno, y lo conserva
+        private void terminar(boolean confirmar) {
+
+            enTransaccion = false;
+
+            if (propio == null) {
+                return;
+            }
+
+            boolean reutilizable = false;
+
+            try {
+
+                usar(propio);
+
+                if (confirmar) {
+                    escribirTodo();
+                    if (isExclusiva()) {
+                        cambiaronRutinas();
+                    }
+                } else {
+                    revertir();
+                }
+
+                reutilizable = !pager.isFallido();
+
+            } finally {
+
+                if (reutilizable && libres.size() < MAX_LIBRES) {
+                    libres.push(propio);
+                } else {
+                    propio.escritura.close();
+                }
+
+                bloqueos.terminar(transaccion);
+                propio = null;
+                transaccion = null;
+                usar(principal);
+            }
+        }
+
+        private long transaccion(Transaction.Tipo tipo, StringBuilder resultado) {
+
+            if (enTransaccion == (tipo == Transaction.Tipo.BEGIN)) {
+                throw new IllegalArgumentException(
+                        enTransaccion ? "Ya hay una transacción abierta" : "No hay ninguna transacción abierta"
+                );
+            }
+
+            if (tipo == Transaction.Tipo.BEGIN) {
+                enTransaccion = true;
+                resultado.append("Transacción iniciada");
+                return 0;
+            }
+
+            boolean confirmar = tipo == Transaction.Tipo.COMMIT;
+            boolean exclusiva = isExclusiva();
+
+            resultado.append(confirmar ? "Transacción confirmada" : "Transacción revertida");
+
+            if (propio == null) {
+                enTransaccion = false;
+                return 0;
+            }
+
+            if (!exclusiva) {
+                turno.acquireUninterruptibly();
+            }
+
+            sesion = this;
+
+            try {
+
+                if (confirmar) {
+                    preparar(null);
+                    comprobarVigente(catalog);
+                }
+
+                terminar(confirmar);
+
+                return pager.ultimoCommit();
+
+            } catch (RuntimeException | StackOverflowError e) {
+                if (enTransaccion) {
+                    terminar(false);
+                }
+                throw new IllegalStateException(e.getMessage() + ". La transacción se revirtió", e);
+            } finally {
+                usar(principal);
+                turno.release();
             }
         }
 
@@ -255,12 +495,6 @@ public class Executor implements Conexion {
             }
         }
 
-        private void soltarTurno() {
-            if (!enTransaccion) {
-                turno.release();
-            }
-        }
-
         // Una transacción sin confirmar se pierde
         @Override
         public void close() {
@@ -269,13 +503,109 @@ public class Executor implements Conexion {
                 return;
             }
 
-            enTransaccion = false;
+            if (!isExclusiva() && propio != null) {
+                turno.acquireUninterruptibly();
+            }
+
+            boolean conTurno = propio != null;
 
             try {
-                revertir();
+                sesion = this;
+                terminar(false);
             } finally {
-                turno.release();
+                if (conTurno) {
+                    turno.release();
+                }
             }
+        }
+    }
+
+    // Todo lo que hace falta para trabajar sobre los cambios de una transacción
+    private final class Motor {
+
+        private final Pager.Escritura escritura;
+        private final Catalog catalog;
+        private final StorageEngine storage;
+        private final Rutinas rutinas;
+        private final Interprete interprete;
+        private final Restricciones restricciones;
+        private final Jobs jobs;
+
+        // Las del catálogo y las rutinas que tiene en memoria
+        private long version = pager.versionCatalogo();
+        private long rutinasLeidas = versionRutinas;
+
+        private Motor(Pager.Escritura escritura) {
+            this(escritura, new Catalog(escritura));
+            interprete.setSecuenciaAparte(this::siguiente);
+        }
+
+        private Motor(Pager.Escritura escritura, Catalog catalog) {
+            this.escritura = escritura;
+            this.catalog = catalog;
+            storage = new StorageEngine(catalog, escritura, registro, espacioLibre);
+            rutinas = new Rutinas(catalog, storage);
+            interprete = new Interprete(catalog, storage, rutinas);
+            interprete.setLimite(limite);
+            restricciones = new Restricciones(catalog, storage, rutinas, interprete);
+            jobs = new Jobs(catalog, storage);
+        }
+
+        // Se guarda al terminar la instrucción, aunque la transacción se deshaga después
+        private long siguiente(String secuencia) {
+
+            if (sesion.isExclusiva()) {
+                return new Secuencias(catalog, storage).siguiente(secuencia);
+            }
+
+            if (principal.version != pager.versionCatalogo()) {
+                principal.recargar();
+            }
+
+            return new Secuencias(principal.catalog, principal.storage).siguiente(secuencia);
+        }
+
+        // Lo que hay en memoria debe coincidir con las páginas
+        private void recargar() {
+            catalog.cargar();
+            rutinas.cargar();
+            version = pager.versionCatalogo();
+            rutinasLeidas = versionRutinas;
+        }
+    }
+
+    private void usar(Motor nuevo) {
+        motor = nuevo;
+        escritura = nuevo.escritura;
+        catalog = nuevo.catalog;
+        storage = nuevo.storage;
+        rutinas = nuevo.rutinas;
+        interprete = nuevo.interprete;
+        restricciones = nuevo.restricciones;
+        jobs = nuevo.jobs;
+    }
+
+    // Otra transacción pudo cambiar el catálogo
+    private void ponerAlDia() {
+        if (motor.rutinasLeidas != versionRutinas) {
+            motor.recargar();
+        } else if (motor.version != pager.versionCatalogo()) {
+            catalog.cargar();
+            motor.version = pager.versionCatalogo();
+        }
+    }
+
+    // Los demás motores las leerán otra vez
+    private void cambiaronRutinas() {
+        versionRutinas++;
+        motor.rutinasLeidas = versionRutinas;
+    }
+
+    // Los números que tomó una transacción
+    private void confirmarSecuencias() {
+        if (principal.escritura.tieneCambios() && !pager.isFallido()) {
+            usar(principal);
+            escribirTodo();
         }
     }
 
@@ -302,10 +632,13 @@ public class Executor implements Conexion {
     private void escribirTodo() {
 
         catalog.escribirCambios();
-        pager.commit();
 
-        if (storage != null) {
-            storage.terminada();
+        if (motor == null) {
+            pager.commit();
+        } else {
+            pager.commit(escritura);
+            storage.confirmada();
+            motor.version = pager.versionCatalogo();
         }
 
         if (llaveNueva) {
@@ -354,7 +687,7 @@ public class Executor implements Conexion {
     private void tomarTurno() {
         try {
             if (!turno.tryAcquire(ESPERA_TURNO, TimeUnit.SECONDS)) {
-                throw new IllegalStateException("La base está ocupada con la transacción de otro usuario: inténtalo de nuevo");
+                throw new IllegalStateException(OCUPADA);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -450,11 +783,8 @@ public class Executor implements Conexion {
     private void abrirMotor(String nombre, char[] password) {
         ranura = nombre;
         clave = password;
-        storage = new StorageEngine(catalog, pager, registro);
-        rutinas = new Rutinas(catalog, storage);
-        interprete = new Interprete(catalog, storage, rutinas);
-        restricciones = new Restricciones(catalog, storage, rutinas, interprete);
-        jobs = new Jobs(catalog, storage);
+        principal = new Motor(pager.getPrincipal(), catalog);
+        usar(principal);
     }
 
     // Comprueba la contraseña con la base ya abierta. Devuelve null si no es correcta
@@ -487,6 +817,7 @@ public class Executor implements Conexion {
         tomarTurno();
 
         try {
+            ponerAlDia();
             nueva.comprobarVigente(catalog);
             pager.ponerRanura(usuario, password);
             confirmarTodo();
@@ -538,6 +869,7 @@ public class Executor implements Conexion {
     public void setLimite(Duration limite) {
         this.limite = limite;
         interprete.setLimite(limite);
+        libres.forEach(libre -> libre.interprete.setLimite(limite));
     }
 
     public boolean isFallido() {
@@ -561,13 +893,10 @@ public class Executor implements Conexion {
 
     private void ejecutarInstruccion(Statement stmt, String sql, Consumer<String> salida) {
 
-        if (stmt instanceof Transaction transaccion) {
-            salida.accept(transaccion(transaccion.tipo()));
-            return;
-        }
-
         if (sesion.enTransaccion) {
-            pager.marcar();
+            escritura.marcar();
+            storage.marcar();
+            sesion.transaccion.marcar();
         }
 
         try {
@@ -583,12 +912,14 @@ public class Executor implements Conexion {
                 escribirTodo();
             }
 
-        } catch (IllegalArgumentException | SecurityException e) {
+        } catch (IllegalArgumentException | SecurityException | Transaccion.Ocupado e) {
 
             // Error de la instrucción: se deshace solo ella y la transacción puede continuar
             if (sesion.enTransaccion) {
-                pager.volverAMarca();
-                recargar();
+                escritura.volverAMarca();
+                storage.volverAMarca();
+                sesion.transaccion.volverAMarca();
+                motor.recargar();
             } else {
                 revertir();
             }
@@ -598,25 +929,28 @@ public class Executor implements Conexion {
         } catch (RuntimeException | StackOverflowError e) {
 
             boolean habiaTransaccion = sesion.enTransaccion;
-            sesion.enTransaccion = false;
 
             if (e instanceof StackOverflowError) {
                 pager.vaciarCache();
             }
 
-            revertir();
+            if (habiaTransaccion) {
+                sesion.terminar(false);
+            } else {
+                revertir();
+            }
 
             throw new IllegalStateException(
                     (e instanceof StackOverflowError ? "La instrucción es demasiado compleja" : e.getMessage())
                             + (habiaTransaccion ? ". La transacción se revirtió" : ""), e);
 
         } finally {
-            pager.quitarMarca();
+            escritura.quitarMarca();
         }
     }
 
     // Ejecuta los jobs que ya tocan, cada uno con los permisos de su dueño y en su propia transacción.
-    // Con una transacción abierta esperan. Devuelve cuántos ejecutó
+    // Los que necesitan algo que otra transacción tiene bloqueado quedan para después. Devuelve cuántos ejecutó
     public int ejecutarJobs(Instant ahora) {
 
         if (jobs == null || !turno.tryAcquire()) {
@@ -624,6 +958,9 @@ public class Executor implements Conexion {
         }
 
         try {
+            usar(principal);
+            ponerAlDia();
+            storage.setTransaccion(new Transaccion(bloqueos, true));
             return ejecutarPendientes(ahora);
         } finally {
             turno.release();
@@ -632,9 +969,9 @@ public class Executor implements Conexion {
 
     private int ejecutarPendientes(Instant ahora) {
 
-        List<Jobs.Job> pendientes = jobs.pendientes(ahora);
+        int ejecutados = 0;
 
-        for (Jobs.Job job : pendientes) {
+        for (Jobs.Job job : jobs.pendientes(ahora)) {
 
             Instant momento = Instant.now();
             long inicio = System.nanoTime();
@@ -650,6 +987,11 @@ public class Executor implements Conexion {
                 jobs.registrar(job.definicion(), resultado.toString(), ahora);
                 confirmarTodo();
 
+            } catch (Transaccion.Ocupado e) {
+                // Sigue pendiente: se intenta otra vez cuando termine la transacción que tiene bloqueadas sus filas
+                revertir();
+                continue;
+
             } catch (RuntimeException | StackOverflowError e) {
 
                 if (e instanceof StackOverflowError) {
@@ -663,57 +1005,27 @@ public class Executor implements Conexion {
             }
 
             registro.anotar(momento, job.dueno(), System.nanoTime() - inicio, error, "JOB " + job.definicion().nombre());
+            ejecutados++;
         }
 
-        return pendientes.size();
+        return ejecutados;
     }
 
-    private String transaccion(Transaction.Tipo tipo) {
-
-        if (sesion.enTransaccion == (tipo == Transaction.Tipo.BEGIN)) {
-            throw new IllegalArgumentException(
-                    sesion.enTransaccion ? "Ya hay una transacción abierta" : "No hay ninguna transacción abierta"
-            );
-        }
-
-        switch (tipo) {
-
-            case BEGIN -> {
-                sesion.enTransaccion = true;
-                return "Transacción iniciada";
-            }
-
-            case COMMIT -> {
-                sesion.enTransaccion = false;
-                escribirTodo();
-                return "Transacción confirmada";
-            }
-
-            default -> {
-                sesion.enTransaccion = false;
-                revertir();
-                return "Transacción revertida";
-            }
-        }
+    private static boolean soloCambiaFilas(Statement stmt) {
+        return stmt instanceof Select || stmt instanceof SelectParaCambiar || stmt instanceof Explain || stmt instanceof Show
+                || stmt instanceof Export || stmt instanceof Modificacion || stmt instanceof Call || stmt instanceof Bloque;
     }
 
     private void revertir() {
 
         llaveNueva = false;
-        pager.rollback();
+        escritura.vaciar();
+        pager.deshacerCifrado();
+        storage.revertida();
 
         if (!pager.isFallido()) {
-            recargar();
+            motor.recargar();
         }
-
-        storage.terminada();
-    }
-
-    // Lo que hay en memoria debe coincidir con las páginas
-    private void recargar() {
-        storage.descartarMemoria();
-        catalog.cargar();
-        rutinas.cargar();
     }
 
     private void autorizar(Statement stmt) {
@@ -724,6 +1036,9 @@ public class Executor implements Conexion {
 
             // Interprete comprueba los permisos de cada tabla
             case Select select -> {
+            }
+
+            case SelectParaCambiar select -> {
             }
 
             case Explain explain -> {
@@ -861,7 +1176,7 @@ public class Executor implements Conexion {
     }
 
     private static boolean devuelveFilas(Statement stmt) {
-        return stmt instanceof Select || stmt instanceof Show
+        return stmt instanceof Select || stmt instanceof SelectParaCambiar || stmt instanceof Show
                 || stmt instanceof Modificacion cambio && cambio.getDevolver() != null;
     }
 
@@ -1053,7 +1368,7 @@ public class Executor implements Conexion {
         cerrado = true;
 
         // Esperar a que termine la instrucción en curso; si tarda demasiado, el WAL evita que se dañe algo
-        if (!isEnTransaccion()) {
+        if (local == null || !local.isExclusiva()) {
             try {
                 turno.tryAcquire(ESPERA_TURNO, TimeUnit.SECONDS);
             } catch (InterruptedException e) {

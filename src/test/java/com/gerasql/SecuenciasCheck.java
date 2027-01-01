@@ -61,7 +61,7 @@ public class SecuenciasCheck {
         sql("DO BEGIN FOR i IN 1..3 DO INSERT INTO v.t (s) VALUES ('b'); END FOR; END");
         filas("SELECT id FROM v.t ORDER BY id", "1", "2", "3", "4");
 
-        // Lo que se deshace no gasta números, y no se repite ninguno
+        // Como en PostgreSQL, lo que se deshace deja un hueco: si no, las transacciones tendrían que esperarse
         sql("BEGIN");
         sql("INSERT INTO v.t (s) VALUES ('c')");
         sql("ROLLBACK");
@@ -69,7 +69,7 @@ public class SecuenciasCheck {
         sql("INSERT INTO v.t (s) VALUES ('d')");
         falla("INSERT INTO v.t (id, s) VALUES (1, 'repetido')");
         sql("COMMIT");
-        filas("SELECT id FROM v.t WHERE s = 'd'", "5");
+        filas("SELECT id FROM v.t WHERE s = 'd'", "6");
 
         falla("INSERT INTO v.t VALUES (NULL, 'x')");
         falla("CREATE TABLE x (id SERIAL DEFAULT 1)");
@@ -95,7 +95,7 @@ public class SecuenciasCheck {
         sql("BEGIN");
         filas("SELECT NEXTVAL('folio')", "1002");
         sql("ROLLBACK");
-        filas("SELECT NEXTVAL('folio')", "1002");
+        filas("SELECT NEXTVAL('folio')", "1003");
 
         sql("ALTER SEQUENCE folio RESTART WITH 2147483646");
         filas("SELECT NEXTVAL('folio'), NEXTVAL('folio'), NEXTVAL('folio')", "2147483646\t2147483647\t2147483648");
@@ -323,8 +323,8 @@ public class SecuenciasCheck {
 
     private static void continua() {
         sql("INSERT INTO v.t (s) VALUES ('z')");
-        filas("SELECT id FROM v.t WHERE s = 'z'", "7");
-        filas("SELECT COUNT(*) FROM v.t WHERE id = 6 AND s = 'ana'", "1");
+        filas("SELECT id FROM v.t WHERE s = 'z'", "8");
+        filas("SELECT COUNT(*) FROM v.t WHERE id = 7 AND s = 'ana'", "1");
         sql("INSERT INTO d (n) VALUES (4)");
         filas("SELECT COUNT(*) FROM d WHERE n = 4 AND f = 10 AND t = 'it''s' AND id IS NOT NULL AND b = TRUE", "1");
         falla("INSERT INTO d (n, t) VALUES (5, NULL)");

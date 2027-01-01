@@ -30,7 +30,7 @@ public class Parser {
     // No pueden ser alias sin AS: "a LEFT JOIN b" se leería como un INNER JOIN con alias LEFT
     private static final Set<String> NO_ALIAS = Set.of(
             "INNER", "JOIN", "ON", "AS", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL",
-            "USING", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "RETURNING"
+            "USING", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "RETURNING", "FOR"
     );
 
     // Lo que puede seguir a una columna llamada case
@@ -209,6 +209,18 @@ public class Parser {
             case "BEGIN", "COMMIT", "ROLLBACK" -> new Transaction(Transaction.Tipo.valueOf(palabra(advance())));
             default -> parseDatos();
         };
+
+        if (resultado instanceof Select select && avanzarSiPalabra("FOR")) {
+
+            expectPalabra("UPDATE");
+
+            if (select.tablas().isEmpty() || select.distinto() || !select.grupo().isEmpty() || select.having() != null
+                    || !select.uniones().isEmpty()) {
+                throw error("FOR UPDATE necesita una tabla, sin DISTINCT, GROUP BY ni UNION");
+            }
+
+            resultado = new SelectParaCambiar(select);
+        }
 
         avanzarSi("SEMICOLON");
         expect("EOF");

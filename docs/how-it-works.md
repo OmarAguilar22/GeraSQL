@@ -193,9 +193,16 @@ Page 7:     version 40        version 41        version 42
 
 Ana always sees the version that existed when she started, even if others save changes. That is why reading never waits for writing. This technique is called **MVCC**. PostgreSQL and MariaDB use it too, although they keep versions of each row and GeraSQL of each page.
 
-Writing does take turns: one transaction at a time. It is simpler and enough for small projects, but it is the main limit compared with a large database.
+To write, each transaction works on **its own copy** of the pages it changes, and nobody else sees it until `COMMIT`. It also locks the rows it touches:
 
-**Code:** `Pager.Instantanea` in `storage/Pager.java`, and `Executor.java`.
+1. Ana changes row 1 and Luis changes row 2. The rows are different, so nobody waits, even if they are on the same page.
+2. Ana commits. Luis's copy is now out of date, so GeraSQL discards it and applies Luis's changes again on the new page.
+3. If Luis wants row 1 before Ana commits, he waits.
+4. If Ana waits for Luis and Luis waits for Ana, neither would ever finish. This is a **deadlock**. GeraSQL notices because the waits form a circle, and rolls one of them back.
+
+Statements that write run one by one, but an open transaction does not get in the way between one statement and the next. A large database runs several at once, and that is now the main limit.
+
+**Code:** `Pager.Instantanea` and `Pager.Escritura` in `storage/Pager.java`, `storage/Transaccion.java` and `Executor.java`.
 
 ## 8. Encryption
 

@@ -14,6 +14,10 @@ public interface Paginas {
         throw new IllegalStateException("Es de solo lectura");
     }
 
+    // Puede sacar páginas de la memoria: quien llama no debe tener ninguna a medio modificar
+    default void aliviar() {
+    }
+
     default void catalogoCambiado() {
         throw new IllegalStateException("Es de solo lectura");
     }

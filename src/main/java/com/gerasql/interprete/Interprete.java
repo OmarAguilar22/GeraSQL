@@ -16,6 +16,7 @@ import com.gerasql.parser.app.Insert;
 import com.gerasql.parser.app.Modificacion;
 import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Select;
+import com.gerasql.parser.app.SelectParaCambiar;
 import com.gerasql.parser.app.Show;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Update;
@@ -55,6 +56,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 // Ejecuta consultas y programas. Comprueba los permisos en cada tabla que toca
 public class Interprete {
@@ -239,6 +241,9 @@ public class Interprete {
     private final Rutinas rutinas;
     private final Planificador planificador;
 
+    // null si se toman con el mismo catálogo
+    private ToLongFunction<String> secuenciaAparte;
+
     // Zona horaria de la sesión y momento en que empezó la instrucción
     private ZoneId zona = ZoneId.systemDefault();
     private Instant ahora = Instant.now();
@@ -272,6 +277,12 @@ public class Interprete {
     }
 
     // SELECT, EXPLAIN, SHOW COLUMNS, INSERT, UPDATE, DELETE o CALL. El resultado se entrega por partes
+    // En una transacción, los números de una secuencia se toman fuera de ella: si no, dos que insertan en la misma
+    // tabla tendrían que esperarse
+    public void setSecuenciaAparte(ToLongFunction<String> secuenciaAparte) {
+        this.secuenciaAparte = secuenciaAparte;
+    }
+
     public void ejecutar(Statement stmt, User usuario, ZoneId zona, boolean json, Consumer<String> salida) {
 
         this.zona = zona;
@@ -282,7 +293,10 @@ public class Interprete {
 
         Contexto contexto = new Contexto(List.of(usuario), false, 0, null, null, null);
 
-        if (stmt instanceof Select select) {
+        if (stmt instanceof SelectParaCambiar cambio) {
+            bloquearFilas(cambio.select(), contexto);
+            mostrar(compilar(cambio.select(), null, contexto), json, salida);
+        } else if (stmt instanceof Select select) {
             mostrar(compilar(select, null, contexto), json, salida);
         } else if (stmt instanceof Modificacion cambio && cambio.getDevolver() != null) {
             mostrar(modificarYDevolver(cambio, contexto), json, salida);
@@ -1361,6 +1375,45 @@ public class Interprete {
     }
 
     // Devuelve las filas tal como quedaron
+    // shortcut: con LIMIT bloquea todas las que cumplen el WHERE, limitarlo si alguna vez estorba
+    private void bloquearFilas(Select select, Contexto contexto) {
+
+        if (select.tablas().size() > 1) {
+            select.tablas().forEach(tabla -> bloquearUnidas(select, tabla, contexto));
+            return;
+        }
+
+        Select.Tabla tabla = select.tablas().get(0);
+        TableSchema schema = abrir(tabla.nombre(), Privilege.UPDATE, contexto);
+        abrir(tabla.nombre(), Privilege.SELECT, contexto);
+
+        Ambito ambito = new Ambito(contexto.ambito());
+        Ambito.Fuente fuente = new Ambito.Fuente(tabla.alias() == null ? tabla.nombre() : tabla.alias(), schema.getColumnas());
+        ambito.agregar(fuente);
+
+        storage.bloquear(buscar(schema, fuente, select.where(), ambito, contexto));
+    }
+
+    // Las filas de una de las tablas de un JOIN. La consulta da sus claves, y con ellas se encuentran
+    private void bloquearUnidas(Select select, Select.Tabla tabla, Contexto contexto) {
+
+        TableSchema schema = abrir(tabla.nombre(), Privilege.UPDATE, contexto);
+        Index clave = schema.getIndices().stream().filter(Index::primario).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "FOR UPDATE con varias tablas necesita que " + tabla.nombre() + " tenga clave primaria"));
+        String nombre = tabla.alias() == null ? tabla.nombre() : tabla.alias();
+        List<Select.Columna> columnas = clave.columnas().stream().map(k -> new Select.Columna(
+                new Expression.Nombre(nombre, schema.getColumnas().get(k).getNombre()), null)).toList();
+        Select claves = new Select(true, columnas, select.tablas(), select.where(), List.of(), null, List.of(), List.of(), null, null);
+
+        for (Row fila : compilar(claves, contexto.ambito(), contexto).filas()) {
+            // En un LEFT JOIN puede no haber fila
+            if (!fila.getValores().contains(null)) {
+                storage.bloquear(buscarClave(schema, clave, fila.getValores(), false));
+            }
+        }
+    }
+
     private List<List<Object>> actualizar(Update update, Contexto contexto) {
 
         TableSchema schema = abrir(update.getTableName(), Privilege.UPDATE, contexto);
@@ -1465,7 +1518,7 @@ public class Interprete {
 
                 List<Object> clave = StorageEngine.clave(foranea.columnas(), fila);
 
-                if (!clave.contains(null) && buscarClave(padre, indice, clave).isEmpty()) {
+                if (!clave.contains(null) && buscarClave(padre, indice, clave, true).isEmpty()) {
                     throw new IllegalArgumentException(
                             "No existe " + clave + " en " + padre.getTableName() + " (clave foránea de "
                                     + schema.getTableName() + ")"
@@ -1498,7 +1551,7 @@ public class Interprete {
                         continue;
                     }
 
-                    List<StorageEngine.Ubicacion> huerfanas = buscarClave(hija, indice, clave);
+                    List<StorageEngine.Ubicacion> huerfanas = buscarClave(hija, indice, clave, false);
 
                     if (huerfanas.isEmpty()) {
                         continue;
@@ -1523,7 +1576,10 @@ public class Interprete {
     }
 
     // Una clave foránea puede unir INT con BIGINT, que en el índice se escriben distinto
-    private List<StorageEngine.Ubicacion> buscarClave(TableSchema schema, Index indice, List<Object> clave) {
+    // referencia: la fila encontrada no se debe borrar hasta que termine esta transacción
+    private List<StorageEngine.Ubicacion> buscarClave(
+            TableSchema schema, Index indice, List<Object> clave, boolean referencia
+    ) {
 
         List<Object> buscada = new ArrayList<>();
 
@@ -1542,6 +1598,10 @@ public class Interprete {
             }
 
             buscada.add(valor);
+        }
+
+        if (referencia) {
+            storage.bloquearReferencia(indice, buscada);
         }
 
         return storage.buscar(schema, indice, buscada);
@@ -2366,7 +2426,7 @@ public class Interprete {
             }
         }
 
-        return secuencias.siguiente(secuencia);
+        return secuenciaAparte == null ? secuencias.siguiente(secuencia) : secuenciaAparte.applyAsLong(secuencia);
     }
 
     // Un texto escrito en la consulta se convierte al tipo con el que se compara: fecha > '2026-01-31'

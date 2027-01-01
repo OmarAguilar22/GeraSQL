@@ -71,7 +71,7 @@ public class WalCheck {
 
         Files.write(db, antes);
         Wal escritor = new Wal(db);
-        escritor.agregar(cambios);
+        escritor.agregar(cambios.size(), cambios.entrySet().iterator());
         escritor.sincronizar();
         escritor.close();
         byte[] completo = Files.readAllBytes(wal);
@@ -185,9 +185,10 @@ public class WalCheck {
 
         Files.write(db, antes);
         Wal escritor = new Wal(db);
-        escritor.agregar(new TreeMap<>(Map.of(
+        Map<Integer, byte[]> cambios = new TreeMap<>(Map.of(
                 0, Arrays.copyOf(despues, Cifrado.BLOQUE),
-                1, Arrays.copyOfRange(despues, Cifrado.BLOQUE, 2 * Cifrado.BLOQUE))));
+                1, Arrays.copyOfRange(despues, Cifrado.BLOQUE, 2 * Cifrado.BLOQUE)));
+        escritor.agregar(cambios.size(), cambios.entrySet().iterator());
         escritor.close();
 
         try (Executor executor = new Executor(db)) {
