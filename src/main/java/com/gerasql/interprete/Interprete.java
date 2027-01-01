@@ -16,6 +16,7 @@ import com.gerasql.parser.app.Insert;
 import com.gerasql.parser.app.Modificacion;
 import com.gerasql.parser.app.Parser;
 import com.gerasql.parser.app.Select;
+import com.gerasql.parser.app.SelectParaCambiar;
 import com.gerasql.parser.app.Show;
 import com.gerasql.parser.app.Statement;
 import com.gerasql.parser.app.Update;
@@ -43,6 +44,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -54,6 +56,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 // Ejecuta consultas y programas. Comprueba los permisos en cada tabla que toca
 public class Interprete {
@@ -238,6 +241,9 @@ public class Interprete {
     private final Rutinas rutinas;
     private final Planificador planificador;
 
+    // null si se toman con el mismo catálogo
+    private ToLongFunction<String> secuenciaAparte;
+
     // Zona horaria de la sesión y momento en que empezó la instrucción
     private ZoneId zona = ZoneId.systemDefault();
     private Instant ahora = Instant.now();
@@ -271,6 +277,12 @@ public class Interprete {
     }
 
     // SELECT, EXPLAIN, SHOW COLUMNS, INSERT, UPDATE, DELETE o CALL. El resultado se entrega por partes
+    // En una transacción, los números de una secuencia se toman fuera de ella: si no, dos que insertan en la misma
+    // tabla tendrían que esperarse
+    public void setSecuenciaAparte(ToLongFunction<String> secuenciaAparte) {
+        this.secuenciaAparte = secuenciaAparte;
+    }
+
     public void ejecutar(Statement stmt, User usuario, ZoneId zona, boolean json, Consumer<String> salida) {
 
         this.zona = zona;
@@ -281,7 +293,10 @@ public class Interprete {
 
         Contexto contexto = new Contexto(List.of(usuario), false, 0, null, null, null);
 
-        if (stmt instanceof Select select) {
+        if (stmt instanceof SelectParaCambiar cambio) {
+            bloquearFilas(cambio.select(), contexto);
+            mostrar(compilar(cambio.select(), null, contexto), json, salida);
+        } else if (stmt instanceof Select select) {
             mostrar(compilar(select, null, contexto), json, salida);
         } else if (stmt instanceof Modificacion cambio && cambio.getDevolver() != null) {
             mostrar(modificarYDevolver(cambio, contexto), json, salida);
@@ -409,8 +424,9 @@ public class Interprete {
         for (TableSchema tabla : tablasVisibles(usuario)) {
             for (Index indice : tabla.getIndices()) {
                 for (int k = 0; k < indice.columnas().size(); k++) {
+                    String columna = tabla.getColumnas().get(indice.columnas().get(k)).getNombre();
                     filas.add(new Row(List.of(tabla.getTableName(), indice.nombre(), indice.unico(), indice.primario(), k + 1,
-                            tabla.getColumnas().get(indice.columnas().get(k)).getNombre())));
+                            indice.ruta() == null ? columna : indice.ruta().texto(columna))));
                 }
             }
         }
@@ -1023,19 +1039,61 @@ public class Interprete {
         return prefijo.toString();
     }
 
+    record RutaDe(Expression.Nombre columna, Index.Ruta ruta) {
+    }
+
+    // Lo que usa un índice sobre un campo JSON: columna -> paso ->> paso, con o sin CAST. null si no es eso
+    static RutaDe rutaDe(Expression expresion) {
+
+        String tipo = expresion instanceof Expression.Conversion c ? c.tipo() : "TEXT";
+        Expression actual = expresion instanceof Expression.Conversion c ? c.expresion() : expresion;
+        LinkedList<Object> pasos = new LinkedList<>();
+
+        while (actual instanceof Expression.Binaria b && b.operador().equals(pasos.isEmpty() ? "->>" : "->")
+                && b.derecha() instanceof Expression.Literal l && (l.valor() instanceof String || l.valor() instanceof Integer)) {
+            pasos.addFirst(l.valor());
+            actual = b.izquierda();
+        }
+
+        return !pasos.isEmpty() && actual instanceof Expression.Nombre nombre
+                ? new RutaDe(nombre, new Index.Ruta(List.copyOf(pasos), tipo)) : null;
+    }
+
+    private record CampoUsado(Ambito.Fuente fuente, Object campo, String tipo) {
+    }
+
+    // null si un índice no puede servir para buscar por esta expresión
+    private static CampoUsado campo(Expression expresion, Ambito ambito) {
+
+        RutaDe ruta = rutaDe(expresion);
+
+        if (ruta == null && !(expresion instanceof Expression.Nombre)) {
+            return null;
+        }
+
+        Ambito.Referencia referencia = ambito.resolver(ruta == null ? (Expression.Nombre) expresion : ruta.columna());
+
+        if (!ambito.fuentes.contains(referencia.fuente())) {
+            return null;
+        }
+
+        return ruta == null ? new CampoUsado(referencia.fuente(), referencia.indice(), referencia.columna().getTipo())
+                : new CampoUsado(referencia.fuente(), new Index.Campo(referencia.indice(), ruta.ruta()), Tipos.base(ruta.ruta().tipo()));
+    }
+
     private List<Planificador.Comparacion> comparaciones(Expression condicion, Ambito ambito, Contexto contexto) {
 
         List<Planificador.Comparacion> encontradas = new ArrayList<>();
 
         if (condicion instanceof Expression.Binaria b && b.operador().equals("LIKE")
-                && b.izquierda() instanceof Expression.Nombre nombre && esPatronFijo(b.derecha())) {
+                && esPatronFijo(b.derecha())) {
 
-            Ambito.Referencia referencia = ambito.resolver(nombre);
+            CampoUsado campo = campo(b.izquierda(), ambito);
             String prefijo = compilar(b.derecha(), ambito, contexto).valor().get() instanceof String patron ? prefijo(patron) : "";
 
-            if (!prefijo.isEmpty() && ambito.fuentes.contains(referencia.fuente()) && referencia.columna().getTipo().equals("TEXT")) {
+            if (!prefijo.isEmpty() && campo != null && campo.tipo().equals("TEXT")) {
                 encontradas.add(new Planificador.Comparacion(
-                        referencia.fuente(), referencia.indice(), "LIKE", () -> new Tipos.Prefijo(prefijo), Set.of()));
+                        campo.fuente(), campo.campo(), "LIKE", () -> new Tipos.Prefijo(prefijo), Set.of()));
             }
 
             return encontradas;
@@ -1051,18 +1109,14 @@ public class Interprete {
             Expression lado = alReves ? binaria.derecha() : binaria.izquierda();
             Expression otro = alReves ? binaria.izquierda() : binaria.derecha();
 
-            if (!(lado instanceof Expression.Nombre nombre)) {
-                continue;
-            }
+            CampoUsado campo = campo(lado, ambito);
 
-            Ambito.Referencia referencia = ambito.resolver(nombre);
-
-            if (!ambito.fuentes.contains(referencia.fuente())) {
+            if (campo == null) {
                 continue;
             }
 
             ambito.usadas = new HashSet<>();
-            String tipo = referencia.columna().getTipo();
+            String tipo = campo.tipo();
             Compilada compilada = adaptar(compilar(otro, ambito, contexto), otro, tipo);
             Set<Ambito.Fuente> usadas = ambito.usadas;
             ambito.usadas = null;
@@ -1072,10 +1126,10 @@ public class Interprete {
             Supplier<Object> valor = numerica
                     ? () -> Tipos.convertir(compilada.valor().get(), tipo, zona) : compilada.valor();
 
-            if (!usadas.contains(referencia.fuente())
+            if (!usadas.contains(campo.fuente())
                     && (!numerica || Tipos.comun(tipo, compilada.tipo()).equals(tipo))) {
                 encontradas.add(new Planificador.Comparacion(
-                        referencia.fuente(), referencia.indice(),
+                        campo.fuente(), campo.campo(),
                         alReves ? alReves(binaria.operador()) : binaria.operador(), valor, usadas
                 ));
             }
@@ -1321,6 +1375,45 @@ public class Interprete {
     }
 
     // Devuelve las filas tal como quedaron
+    // shortcut: con LIMIT bloquea todas las que cumplen el WHERE, limitarlo si alguna vez estorba
+    private void bloquearFilas(Select select, Contexto contexto) {
+
+        if (select.tablas().size() > 1) {
+            select.tablas().forEach(tabla -> bloquearUnidas(select, tabla, contexto));
+            return;
+        }
+
+        Select.Tabla tabla = select.tablas().get(0);
+        TableSchema schema = abrir(tabla.nombre(), Privilege.UPDATE, contexto);
+        abrir(tabla.nombre(), Privilege.SELECT, contexto);
+
+        Ambito ambito = new Ambito(contexto.ambito());
+        Ambito.Fuente fuente = new Ambito.Fuente(tabla.alias() == null ? tabla.nombre() : tabla.alias(), schema.getColumnas());
+        ambito.agregar(fuente);
+
+        storage.bloquear(buscar(schema, fuente, select.where(), ambito, contexto));
+    }
+
+    // Las filas de una de las tablas de un JOIN. La consulta da sus claves, y con ellas se encuentran
+    private void bloquearUnidas(Select select, Select.Tabla tabla, Contexto contexto) {
+
+        TableSchema schema = abrir(tabla.nombre(), Privilege.UPDATE, contexto);
+        Index clave = schema.getIndices().stream().filter(Index::primario).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "FOR UPDATE con varias tablas necesita que " + tabla.nombre() + " tenga clave primaria"));
+        String nombre = tabla.alias() == null ? tabla.nombre() : tabla.alias();
+        List<Select.Columna> columnas = clave.columnas().stream().map(k -> new Select.Columna(
+                new Expression.Nombre(nombre, schema.getColumnas().get(k).getNombre()), null)).toList();
+        Select claves = new Select(true, columnas, select.tablas(), select.where(), List.of(), null, List.of(), List.of(), null, null);
+
+        for (Row fila : compilar(claves, contexto.ambito(), contexto).filas()) {
+            // En un LEFT JOIN puede no haber fila
+            if (!fila.getValores().contains(null)) {
+                storage.bloquear(buscarClave(schema, clave, fila.getValores(), false));
+            }
+        }
+    }
+
     private List<List<Object>> actualizar(Update update, Contexto contexto) {
 
         TableSchema schema = abrir(update.getTableName(), Privilege.UPDATE, contexto);
@@ -1425,7 +1518,7 @@ public class Interprete {
 
                 List<Object> clave = StorageEngine.clave(foranea.columnas(), fila);
 
-                if (!clave.contains(null) && buscarClave(padre, indice, clave).isEmpty()) {
+                if (!clave.contains(null) && buscarClave(padre, indice, clave, true).isEmpty()) {
                     throw new IllegalArgumentException(
                             "No existe " + clave + " en " + padre.getTableName() + " (clave foránea de "
                                     + schema.getTableName() + ")"
@@ -1458,7 +1551,7 @@ public class Interprete {
                         continue;
                     }
 
-                    List<StorageEngine.Ubicacion> huerfanas = buscarClave(hija, indice, clave);
+                    List<StorageEngine.Ubicacion> huerfanas = buscarClave(hija, indice, clave, false);
 
                     if (huerfanas.isEmpty()) {
                         continue;
@@ -1483,7 +1576,10 @@ public class Interprete {
     }
 
     // Una clave foránea puede unir INT con BIGINT, que en el índice se escriben distinto
-    private List<StorageEngine.Ubicacion> buscarClave(TableSchema schema, Index indice, List<Object> clave) {
+    // referencia: la fila encontrada no se debe borrar hasta que termine esta transacción
+    private List<StorageEngine.Ubicacion> buscarClave(
+            TableSchema schema, Index indice, List<Object> clave, boolean referencia
+    ) {
 
         List<Object> buscada = new ArrayList<>();
 
@@ -1504,13 +1600,17 @@ public class Interprete {
             buscada.add(valor);
         }
 
+        if (referencia) {
+            storage.bloquearReferencia(indice, buscada);
+        }
+
         return storage.buscar(schema, indice, buscada);
     }
 
     // Existe siempre: se crea junto con la clave foránea
     private static Index indiceDe(TableSchema schema, List<Integer> columnas) {
         return schema.getIndices().stream()
-                .filter(i -> i.columnas().equals(columnas))
+                .filter(i -> i.ruta() == null && i.columnas().equals(columnas))
                 .max(Comparator.comparing(Index::unico))
                 .orElseThrow(() -> new IllegalStateException("Falta un índice en " + schema.getTableName()));
     }
@@ -2326,7 +2426,7 @@ public class Interprete {
             }
         }
 
-        return secuencias.siguiente(secuencia);
+        return secuenciaAparte == null ? secuencias.siguiente(secuencia) : secuenciaAparte.applyAsLong(secuencia);
     }
 
     // Un texto escrito en la consulta se convierte al tipo con el que se compara: fecha > '2026-01-31'
@@ -2343,6 +2443,11 @@ public class Interprete {
     }
 
     // Lo que se guarda en una columna o variable: un texto se convierte si hace falta
+    // Al cambiar el tipo de una columna se admite lo mismo que con CAST
+    Object convertido(Column columna, Object valor) {
+        return asignable(columna, Tipos.convertir(valor, columna.getTipo(), zona));
+    }
+
     private Object asignable(Column columna, Object valor) {
         Object convertido = Tipos.asignar(valor, columna.getDeclaracion(), zona);
         StorageEngine.validarTipo(columna, convertido);

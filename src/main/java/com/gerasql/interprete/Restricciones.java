@@ -17,9 +17,13 @@ import com.gerasql.storage.Tipos;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 // Tablas, claves e índices. Si algo falla, quien llama debe deshacer la instrucción
 public class Restricciones {
+
+    private static final Set<String> TIPOS_DE_RUTA =
+            Set.of("TEXT", "INT", "BIGINT", "DECIMAL", "FLOAT", "BOOL", "DATE", "UUID");
 
     private final Catalog catalog;
     private final StorageEngine storage;
@@ -132,6 +136,9 @@ public class Restricciones {
             case Constraint.Index indice -> agregarIndice(schema, indice);
             case Constraint.ForeignKey foranea -> agregarForanea(schema, foranea, usuario);
             case Constraint.NoNula noNula -> cambiarNoNula(schema, noNula);
+            case Constraint.Tipo cambio -> cambiarTipo(schema, cambio);
+            case Constraint.Nombre cambio -> renombrar(schema, cambio);
+            case Constraint.Defecto cambio -> cambiarDefecto(schema, cambio);
         }
 
         catalog.guardar();
@@ -155,7 +162,78 @@ public class Restricciones {
         schema.getNoNulas().remove(k);
     }
 
+    private void cambiarTipo(TableSchema schema, Constraint.Tipo cambio) {
+
+        int k = schema.indiceColumna(cambio.columna());
+        Column vieja = schema.getColumnas().get(k);
+        Column nueva = new Column(vieja.getNombre(), cambio.tipo(), vieja.getDefecto());
+
+        storage.cambiarTipo(schema, k, nueva, valor -> interprete.convertido(nueva, valor));
+
+        for (TableSchema tabla : catalog.getSchemas().values()) {
+            for (ForeignKey foranea : tabla.getForaneas()) {
+                comprobarTipos(tabla, foranea.columnas(), catalog.buscarTabla(foranea.tabla()), foranea.referencias());
+            }
+        }
+
+        if (nueva.getDefecto() != null) {
+            interprete.comprobarDefecto(schema, nueva);
+        }
+    }
+
+    // Las claves y los índices usan posiciones, pero la secuencia de un SERIAL lleva el nombre de su columna
+    private void renombrar(TableSchema schema, Constraint.Nombre cambio) {
+
+        int k = schema.indiceColumna(cambio.columna());
+        Column vieja = schema.getColumnas().get(k);
+        String tabla = schema.getTableName();
+        boolean serial = vieja.esSerial(tabla);
+
+        schema.cambiarColumna(k, serial ? Column.serial(tabla, cambio.nuevo(), vieja.getDeclaracion())
+                : new Column(cambio.nuevo(), vieja.getDeclaracion(), vieja.getDefecto()));
+
+        String antes = Column.secuencia(tabla, vieja.getNombre());
+        String despues = Column.secuencia(tabla, cambio.nuevo());
+
+        if (serial && !antes.equals(despues)) {
+            new Secuencias(catalog, storage).renombrar(antes, despues);
+        }
+    }
+
+    // Un SERIAL deja de serlo, y su secuencia ya no hace falta
+    private void cambiarDefecto(TableSchema schema, Constraint.Defecto cambio) {
+
+        int k = schema.indiceColumna(cambio.columna());
+        Column vieja = schema.getColumnas().get(k);
+        Column nueva = new Column(vieja.getNombre(), vieja.getDeclaracion(), cambio.defecto());
+
+        schema.cambiarColumna(k, nueva);
+
+        if (nueva.getDefecto() != null) {
+            interprete.comprobarDefecto(schema, nueva);
+        }
+
+        if (vieja.esSerial(schema.getTableName()) && !nueva.esSerial(schema.getTableName())) {
+            new Secuencias(catalog, storage).eliminar(Column.secuencia(schema.getTableName(), vieja.getNombre()));
+        }
+    }
+
     private void agregarIndice(TableSchema schema, Constraint.Index definicion) {
+
+        if (definicion.ruta() != null) {
+
+            Interprete.RutaDe ruta = Interprete.rutaDe(definicion.ruta());
+
+            if (ruta == null || ruta.ruta().pasos().stream().anyMatch(p -> p.toString().contains(Catalog.RUTA))
+                    || !TIPOS_DE_RUTA.contains(Tipos.base(ruta.ruta().tipo()))) {
+                throw new IllegalArgumentException("Un índice usa columnas, o un campo de un JSON: (columna ->> 'campo') o "
+                        + "(CAST(columna ->> 'campo' AS tipo)), con un tipo que no dependa de la zona horaria");
+            }
+
+            crearIndice(schema, definicion.nombre(), definicion.unico(), false,
+                    List.of(schema.indiceColumna(ruta.columna().nombre())), ruta.ruta());
+            return;
+        }
 
         List<Integer> columnas = columnas(schema, definicion.columnas());
         String nombre = definicion.nombre();
@@ -174,11 +252,11 @@ public class Restricciones {
             nombre = nombre("UQ_", schema, columnas);
         }
 
-        crearIndice(schema, nombre, definicion.unico(), definicion.primario(), columnas);
+        crearIndice(schema, nombre, definicion.unico(), definicion.primario(), columnas, null);
     }
 
     private void crearIndice(
-            TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas
+            TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas, Index.Ruta ruta
     ) {
 
         for (TableSchema otra : catalog.getSchemas().values()) {
@@ -187,14 +265,14 @@ public class Restricciones {
             }
         }
 
-        schema.getIndices().add(storage.crearIndice(schema, nombre, unico, primario, columnas));
+        schema.getIndices().add(storage.crearIndice(schema, nombre, unico, primario, columnas, ruta));
     }
 
     // Al convertir una base en la que los índices no estaban en disco
     public void reconstruirIndices() {
         for (TableSchema schema : catalog.getSchemas().values()) {
             schema.getIndices().replaceAll(i ->
-                    storage.crearIndice(schema, i.nombre(), i.unico(), i.primario(), i.columnas()));
+                    storage.crearIndice(schema, i.nombre(), i.unico(), i.primario(), i.columnas(), i.ruta()));
         }
     }
 
@@ -218,6 +296,27 @@ public class Restricciones {
             throw new IllegalArgumentException("La clave foránea y sus referencias deben tener las mismas columnas");
         }
 
+        comprobarTipos(schema, columnas, padre, referencias);
+        if (!tieneIndice(padre, referencias, true)) {
+            throw new IllegalArgumentException(
+                    "Las columnas de " + padre.getTableName() + " deben ser PRIMARY KEY o UNIQUE, en el mismo orden"
+            );
+        }
+
+        if (!tieneIndice(schema, columnas, false)) {
+            crearIndice(schema, nombre("FK_", schema, columnas), false, false, columnas, null);
+        }
+
+        schema.getForaneas().add(new ForeignKey(
+                columnas, padre.getTableName(), referencias, definicion.cascada()
+        ));
+
+        interprete.comprobarForaneas(schema, storage.recorrer(schema).stream().map(u -> u.fila().getValores()).toList());
+    }
+
+    private static void comprobarTipos(
+            TableSchema schema, List<Integer> columnas, TableSchema padre, List<Integer> referencias
+    ) {
         for (int k = 0; k < columnas.size(); k++) {
 
             String tipo = schema.getColumnas().get(columnas.get(k)).getTipo();
@@ -227,22 +326,6 @@ public class Restricciones {
                 throw new IllegalArgumentException("La clave foránea y sus referencias deben ser del mismo tipo");
             }
         }
-
-        if (!tieneIndice(padre, referencias, true)) {
-            throw new IllegalArgumentException(
-                    "Las columnas de " + padre.getTableName() + " deben ser PRIMARY KEY o UNIQUE, en el mismo orden"
-            );
-        }
-
-        if (!tieneIndice(schema, columnas, false)) {
-            crearIndice(schema, nombre("FK_", schema, columnas), false, false, columnas);
-        }
-
-        schema.getForaneas().add(new ForeignKey(
-                columnas, padre.getTableName(), referencias, definicion.cascada()
-        ));
-
-        interprete.comprobarForaneas(schema, storage.recorrer(schema).stream().map(u -> u.fila().getValores()).toList());
     }
 
     public TableSchema tablaDelIndice(String nombre) {
@@ -325,7 +408,7 @@ public class Restricciones {
     }
 
     private static boolean tieneIndice(TableSchema schema, List<Integer> columnas, boolean unico) {
-        return schema.getIndices().stream().anyMatch(i -> i.columnas().equals(columnas) && (i.unico() || !unico));
+        return schema.getIndices().stream().anyMatch(i -> i.ruta() == null && i.columnas().equals(columnas) && (i.unico() || !unico));
     }
 
     private static List<Integer> columnas(TableSchema schema, List<String> nombres) {

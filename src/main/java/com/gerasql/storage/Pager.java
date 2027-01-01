@@ -15,6 +15,8 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,9 +48,6 @@ public final class Pager implements Paginas, AutoCloseable {
     // Tras un error de escritura, la memoria y el disco pueden no coincidir
     private volatile boolean fallido;
 
-    // Contenido de cada página al empezar la instrucción; null si no tenía cambios sin confirmar
-    private Map<Integer, byte[]> marca;
-
     private Cifrado cifrado = new Cifrado();
 
     // Cifrado antes de cambiar las ranuras o la clave; null si no hay cambios sin confirmar
@@ -67,9 +66,17 @@ public final class Pager implements Paginas, AutoCloseable {
     // null si no se usa
     private final Testigo testigo;
 
-    // Páginas que modificó la transacción en curso
-    // shortcut: una transacción debe caber en memoria, escribirlas antes al WAL cuando alguna no quepa
-    private final TreeMap<Integer, Page> sucias = new TreeMap<>();
+    // La que escribe directamente en el Pager. Las demás transacciones abiertas tienen la suya
+    private final Escritura principal = new Escritura();
+    private final Set<Escritura> abiertas = new HashSet<>();
+
+    // Páginas sin confirmar que una transacción tiene en memoria; las demás van a un archivo temporal, cifradas.
+    // La mitad que la caché. Se puede cambiar en las pruebas
+    static int maxSucias = (int) Math.clamp(Runtime.getRuntime().maxMemory() / 8 / (Page.SIZE + 200), 128, 2_000_000);
+
+    private RandomAccessFile temporal;
+    private long finTemporal;
+    private int usosTemporal;
 
     // Versión de una página que está en el WAL. commit crece con cada transacción; el archivo es el 0
     private record Version(long commit, long posicion, Cifrado cifrado, Version anterior) {
@@ -103,7 +110,6 @@ public final class Pager implements Paginas, AutoCloseable {
 
     private volatile Confirmado escrito = new Confirmado(0, 0, 0, null);
     private volatile Confirmado durable = escrito;
-    private boolean cambioCatalogo;
 
     private final Object disco = new Object();
 
@@ -161,6 +167,7 @@ public final class Pager implements Paginas, AutoCloseable {
             throw new IllegalStateException("La base de datos está en uso: " + ruta);
         }
 
+        Files.deleteIfExists(rutaTemporal());
         wal = new Wal(ruta);
 
         pendientes = wal.recuperar();
@@ -268,7 +275,7 @@ public final class Pager implements Paginas, AutoCloseable {
         Page catalogo = new Page(new byte[Page.SIZE]);
 
         catalogo.getDatos().putInt(0, FIRMA).putInt(4, 1);
-        sucias.put(0, catalogo);
+        principal.poner(0, catalogo);
 
         return null;
     }
@@ -328,7 +335,7 @@ public final class Pager implements Paginas, AutoCloseable {
 
         for (int id = 0; id < original.length / Page.SIZE; id++) {
             Page pagina = new Page(Arrays.copyOfRange(original, id * Page.SIZE, (id + 1) * Page.SIZE));
-            sucias.put(id, pagina);
+            principal.poner(id, pagina);
         }
     }
 
@@ -592,6 +599,7 @@ public final class Pager implements Paginas, AutoCloseable {
         int paginas = pagina(0).getDatos().getInt(4);
 
         for (int id = 0; id < paginas; id++) {
+            aliviar();
             modificable(id);
         }
 
@@ -600,28 +608,294 @@ public final class Pager implements Paginas, AutoCloseable {
         cifrado.ponerRanura(nombre, password);
     }
 
-    // Lo que ve la transacción en curso, con sus propios cambios
+    // Lo que ve quien escribe directamente, con sus propios cambios
     @Override
     public Page pagina(int pageId) {
-        Page sucia = sucias.get(pageId);
-        return sucia != null ? Page.soloLectura(sucia.bytes()) : leer(pageId, escrito.commit());
+        return principal.pagina(pageId);
     }
 
     @Override
     public Page modificable(int pageId) {
+        return principal.modificable(pageId);
+    }
 
-        Page pagina = sucias.get(pageId);
+    @Override
+    public int nuevaPagina() {
+        return principal.nuevaPagina();
+    }
 
-        if (marca != null && !marca.containsKey(pageId)) {
-            marca.put(pageId, pagina == null ? null : pagina.bytes().clone());
+    @Override
+    public void aliviar() {
+        principal.aliviar();
+    }
+
+    @Override
+    public void catalogoCambiado() {
+        principal.catalogoCambiado();
+    }
+
+    public Escritura getPrincipal() {
+        return principal;
+    }
+
+    // Se puede usar para una transacción tras otra
+    public Escritura nuevaEscritura() {
+        Escritura nueva = new Escritura();
+        abiertas.add(nueva);
+        return nueva;
+    }
+
+    private Path rutaTemporal() {
+        return Path.of(ruta + "-tmp");
+    }
+
+    // Una página que no cabía en memoria. Con su resumen se nota si alguien cambia el archivo
+    private record Fuera(long posicion, Cifrado cifrado, byte[] huella) {
+    }
+
+    // Los cambios sin confirmar de una transacción. Lee siempre lo último escrito: si otra cambia una de sus
+    // páginas queda obsoleta, y hay que vaciarla y volver a hacer los cambios. Solo se usa con el turno
+    public final class Escritura implements Paginas, AutoCloseable {
+
+        // Page, o Fuera si no cabe en memoria
+        private final TreeMap<Integer, Object> sucias = new TreeMap<>();
+        private int enMemoria;
+
+        // Lo que había al empezar la instrucción: byte[], Fuera, o null si la página no tenía cambios
+        private Map<Integer, Object> marca;
+        private int marcadas;
+
+        // Páginas de Fuera que se acaban de leer
+        private final Map<Integer, Page> releidas = new LinkedHashMap<>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Integer, Page> eldest) {
+                return size() > 256;
+            }
+        };
+
+        private boolean usaTemporal;
+        private boolean cambioCatalogo;
+        private boolean obsoleta;
+
+        private Escritura() {
         }
 
-        if (pagina == null) {
-            pagina = new Page(leer(pageId, escrito.commit()).bytes().clone());
-            sucias.put(pageId, pagina);
+        public boolean tieneCambios() {
+            return !sucias.isEmpty();
         }
 
-        return pagina;
+        public boolean isObsoleta() {
+            return obsoleta;
+        }
+
+        // nueva es una Page, un Fuera, o null si la página deja de tener cambios
+        private void poner(int pageId, Object nueva) {
+
+            Object vieja = nueva == null ? sucias.remove(pageId) : sucias.put(pageId, nueva);
+
+            enMemoria += (nueva instanceof Page ? 1 : 0) - (vieja instanceof Page ? 1 : 0);
+            releidas.remove(pageId);
+        }
+
+        @Override
+        public Page pagina(int pageId) {
+
+            Object sucia = sucias.get(pageId);
+
+            if (sucia instanceof Fuera fuera) {
+                return releidas.computeIfAbsent(pageId, id -> Page.soloLectura(leerTemporal(id, fuera)));
+            }
+
+            return sucia instanceof Page pagina ? Page.soloLectura(pagina.bytes()) : leer(pageId, escrito.commit());
+        }
+
+        @Override
+        public Page modificable(int pageId) {
+
+            Object sucia = sucias.get(pageId);
+
+            if (marca != null && !marca.containsKey(pageId)) {
+                marca.put(pageId, sucia instanceof Page pagina ? pagina.bytes().clone() : sucia);
+                marcadas += sucia instanceof Page ? 1 : 0;
+            }
+
+            if (sucia instanceof Page pagina) {
+                return pagina;
+            }
+
+            Page pagina = new Page(sucia instanceof Fuera fuera ? leerTemporal(pageId, fuera)
+                    : leer(pageId, escrito.commit()).bytes().clone());
+
+            poner(pageId, pagina);
+
+            return pagina;
+        }
+
+        // Reserva una página vacía y devuelve su id
+        @Override
+        public int nuevaPagina() {
+
+            Page catalogo = modificable(0);
+            int pageId = catalogo.getDatos().getInt(4);
+
+            Page pagina = new Page(new byte[Page.SIZE]);
+            pagina.inicializar();
+            poner(pageId, pagina);
+
+            if (marca != null) {
+                marca.put(pageId, null);
+            }
+
+            catalogo.getDatos().putInt(4, pageId + 1);
+
+            return pageId;
+        }
+
+        @Override
+        public void catalogoCambiado() {
+            cambioCatalogo = true;
+        }
+
+        @Override
+        public void aliviar() {
+
+            if (enMemoria > maxSucias) {
+                sucias.replaceAll((id, sucia) -> sucia instanceof Page pagina ? sacar(id, pagina.bytes()) : sucia);
+                enMemoria = 0;
+            }
+
+            if (marcadas > maxSucias) {
+                marca.replaceAll((id, antes) -> antes instanceof byte[] bytes ? sacar(id, bytes) : antes);
+                marcadas = 0;
+            }
+        }
+
+        private Fuera sacar(int pageId, byte[] bytes) {
+
+            try {
+
+                if (temporal == null) {
+                    temporal = abrirPrivado(rutaTemporal());
+                }
+
+                if (!usaTemporal) {
+                    usaTemporal = true;
+                    usosTemporal++;
+                }
+
+                byte[] bloque = cifrado.cifrarPagina(pageId, bytes);
+                Fuera fuera = new Fuera(finTemporal, cifrado, Cifrado.huella(bloque));
+
+                temporal.seek(finTemporal);
+                temporal.write(bloque);
+                finTemporal += bloque.length;
+
+                return fuera;
+
+            } catch (IOException e) {
+                throw new UncheckedIOException("La transacción no cabe en memoria ni en el disco: " + e.getMessage(), e);
+            }
+        }
+
+        private byte[] leerTemporal(int pageId, Fuera fuera) {
+
+            byte[] bloque;
+
+            try {
+                bloque = Pager.leer(temporal.getChannel(), fuera.posicion(), Cifrado.BLOQUE);
+            } catch (IOException e) {
+                throw new UncheckedIOException("No se pudo leer el archivo temporal", e);
+            }
+
+            if (!Arrays.equals(Cifrado.huella(bloque), fuera.huella())) {
+                throw new IllegalStateException("El archivo temporal está dañado o fue alterado");
+            }
+
+            return fuera.cifrado().descifrarPagina(pageId, bloque);
+        }
+
+        // Empieza una instrucción que se podrá deshacer sin perder el resto de la transacción
+        public void marcar() {
+            marca = new HashMap<>();
+            marcadas = 0;
+        }
+
+        public void quitarMarca() {
+            marca = null;
+            marcadas = 0;
+        }
+
+        public void volverAMarca() {
+            marca.forEach((pageId, antes) -> poner(pageId, antes instanceof byte[] bytes ? new Page(bytes) : antes));
+            quitarMarca();
+        }
+
+        // Descarta los cambios
+        public void vaciar() {
+
+            quitarMarca();
+            sucias.clear();
+            releidas.clear();
+            enMemoria = 0;
+            cambioCatalogo = false;
+            obsoleta = false;
+
+            if (!usaTemporal) {
+                return;
+            }
+
+            usaTemporal = false;
+            usosTemporal--;
+
+            if (usosTemporal == 0) {
+                finTemporal = 0;
+                try {
+                    temporal.setLength(0);
+                } catch (IOException e) {
+                    // Solo ocupa disco: se borra al cerrar
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            vaciar();
+            abiertas.remove(this);
+        }
+
+        // Cifra cada página al escribirla, y al final el sello de todas
+        private Iterator<Map.Entry<Integer, byte[]>> bloques() {
+
+            Iterator<Map.Entry<Integer, Object>> paginas = sucias.entrySet().iterator();
+
+            return new Iterator<>() {
+
+                private boolean sellado;
+
+                @Override
+                public boolean hasNext() {
+                    return !sellado;
+                }
+
+                @Override
+                public Map.Entry<Integer, byte[]> next() {
+
+                    if (!paginas.hasNext()) {
+                        sellado = true;
+                        return Map.entry(0, cifrado.sellar(merkle.raiz()));
+                    }
+
+                    Map.Entry<Integer, Object> sucia = paginas.next();
+                    int pageId = sucia.getKey();
+                    byte[] bloque = cifrado.cifrarPagina(pageId, sucia.getValue() instanceof Page pagina ? pagina.bytes()
+                            : leerTemporal(pageId, (Fuera) sucia.getValue()));
+
+                    merkle.poner(pageId, Cifrado.huella(bloque));
+
+                    return Map.entry(pageId + 1, bloque);
+                }
+            };
+        }
     }
 
     // La versión más reciente de la página hasta ese commit
@@ -684,78 +958,62 @@ public final class Pager implements Paginas, AutoCloseable {
         };
     }
 
-    // Reserva una página vacía y devuelve su id
-    @Override
-    public int nuevaPagina() {
-
-        Page catalogo = modificable(0);
-        int pageId = catalogo.getDatos().getInt(4);
-
-        Page pagina = new Page(new byte[Page.SIZE]);
-        pagina.inicializar();
-        sucias.put(pageId, pagina);
-
-        if (marca != null) {
-            marca.put(pageId, null);
-        }
-
-        catalogo.getDatos().putInt(4, pageId + 1);
-
-        return pageId;
-    }
-
-    @Override
-    public void catalogoCambiado() {
-        cambioCatalogo = true;
-    }
-
     // Escribe en el WAL las páginas modificadas, como una sola transacción. Devuelve su número:
     // no está confirmada hasta llamar a confirmar, que ya no necesita que los demás esperen
     public long commit() {
+        return commit(principal);
+    }
+
+    public long commit(Escritura escritura) {
+
+        TreeMap<Integer, Object> sucias = escritura.sucias;
 
         if (sucias.isEmpty() && anterior == null) {
             return escrito.commit();
         }
 
-        Map<Integer, byte[]> bloques = new TreeMap<>();
-
-        sucias.forEach((pageId, pagina) -> {
-            byte[] bloque = cifrado.cifrarPagina(pageId, pagina.bytes());
-            bloques.put(pageId + 1, bloque);
-            merkle.poner(pageId, Cifrado.huella(bloque));
-        });
-
-        bloques.put(0, cifrado.sellar(merkle.raiz()));
-
         long commit = escrito.commit() + 1;
 
         try {
 
-            wal.agregar(bloques).forEach((id, posicion) -> {
+            wal.agregar(sucias.size() + 1, escritura.bloques()).forEach((id, posicion) -> {
                 if (id > 0) {
                     versiones.merge(id - 1, new Version(commit, posicion, cifrado, null),
                             (vieja, nueva) -> new Version(commit, posicion, cifrado, vieja));
                 }
             });
 
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             fallido = true;
-            throw new UncheckedIOException("No se pudo escribir en disco: " + e.getMessage(), e);
+            throw new IllegalStateException("No se pudo escribir en disco: " + e.getMessage(), e);
         }
 
-        sucias.forEach((pageId, pagina) ->
-                guardarEnCache(new Clave(pageId, commit), Page.soloLectura(pagina.bytes())));
+        sucias.forEach((pageId, sucia) -> {
 
-        escrito = new Confirmado(commit, cambioCatalogo ? commit : escrito.catalogo(), cifrado.contador(), cifrado.sello());
-        cambioCatalogo = false;
+            if (sucia instanceof Page pagina) {
+                guardarEnCache(new Clave(pageId, commit), Page.soloLectura(pagina.bytes()));
+            }
+
+            for (Escritura otra : abiertas) {
+                otra.obsoleta |= otra != escritura && otra.sucias.containsKey(pageId);
+            }
+        });
+
+        escrito = new Confirmado(commit, escritura.cambioCatalogo ? commit : escrito.catalogo(),
+                cifrado.contador(), cifrado.sello());
         anterior = null;
-        sucias.clear();
+        escritura.vaciar();
 
         if (aplicarYa || wal.tamano() > siguienteAplicacion) {
             aplicarWal();
         }
 
         return commit;
+    }
+
+    // Cambia solo cuando cambia el catálogo
+    public long versionCatalogo() {
+        return escrito.catalogo();
     }
 
     // El número de la última transacción escrita, aunque aún no esté confirmada
@@ -942,28 +1200,6 @@ public final class Pager implements Paginas, AutoCloseable {
         return new Instantanea();
     }
 
-    // Empieza una instrucción que se podrá deshacer sin perder el resto de la transacción
-    public void marcar() {
-        marca = new HashMap<>();
-    }
-
-    public void quitarMarca() {
-        marca = null;
-    }
-
-    public void volverAMarca() {
-
-        marca.forEach((pageId, bytes) -> {
-            if (bytes == null) {
-                sucias.remove(pageId);
-            } else {
-                sucias.put(pageId, new Page(bytes));
-            }
-        });
-
-        marca = null;
-    }
-
     // Tras agotar la pila no se puede confiar en lo que quedó en memoria
     public void vaciarCache() {
         cache = nuevaCache();
@@ -972,9 +1208,11 @@ public final class Pager implements Paginas, AutoCloseable {
     // Vuelve a lo último confirmado
     public void rollback() {
 
-        sucias.clear();
-        cambioCatalogo = false;
+        principal.vaciar();
+        deshacerCifrado();
+    }
 
+    public void deshacerCifrado() {
         if (anterior != null) {
             cifrado = anterior;
             anterior = null;
@@ -1001,7 +1239,7 @@ public final class Pager implements Paginas, AutoCloseable {
 
         try {
             if (!fallido && archivo.getChannel().isOpen() && !versiones.isEmpty()) {
-                sucias.clear();
+                principal.vaciar();
                 aplicarWal();
             }
 
@@ -1024,7 +1262,8 @@ public final class Pager implements Paginas, AutoCloseable {
 
     // El WAL se cierra primero, mientras el bloqueo del archivo sigue activo
     private void cerrarArchivos() throws IOException {
-        try (archivo; Wal w = wal; Testigo t = testigo) {
+        try (archivo; Wal w = wal; Testigo t = testigo; RandomAccessFile tmp = temporal) {
         }
+        Files.deleteIfExists(rutaTemporal());
     }
 }

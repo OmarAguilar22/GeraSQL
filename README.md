@@ -9,7 +9,7 @@
 A SQL database engine written in Java 21, with no dependencies. It is meant for small projects: it runs as a local file, inside your Java program, or as a server for several computers.
 
 - **Always encrypted:** every page of the file uses AES-256-GCM.
-- **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`, with crash recovery. Reads never wait for writes.
+- **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`, with crash recovery. Several can write at the same time, and reads never wait for writes.
 - **SQL:** inner, left, right and full joins, subqueries, indexes, foreign keys, functions, procedures, packages, anonymous blocks, triggers, scheduled jobs and schemas.
 - **Types:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, dates with time zones, and text in any language.
 - **Users and permissions** per table and per kind of object.
@@ -235,6 +235,20 @@ ALTER TABLE clientes DROP COLUMN nota;
 - `DROP COLUMN` rewrites the table and also removes the indexes and foreign keys of that column. It fails if another table points to it. It does not check views, functions or triggers: the ones that use it will fail when they run.
 - A foreign key can join `INT` with `BIGINT`.
 
+And you can change the existing ones:
+
+```sql
+ALTER TABLE clientes ALTER COLUMN id TYPE BIGINT;
+ALTER TABLE clientes ALTER COLUMN puntos SET DEFAULT 10;
+ALTER TABLE clientes ALTER COLUMN puntos DROP DEFAULT;
+ALTER TABLE clientes RENAME COLUMN puntos TO saldo;
+```
+
+- `TYPE` converts each value as `CAST` would. If one cannot be converted or does not fit, the table stays as it was.
+- When you change a `SERIAL` to `BIGINT`, it becomes a `BIGSERIAL`. The columns that point to it can stay as `INT`, but change them too if you will go over 2,147,483,647.
+- `RENAME` does not change views, functions or triggers. When you rename a `SERIAL` column, its sequence is renamed too.
+- `DROP DEFAULT` on a `SERIAL` column deletes its sequence: it becomes a normal integer.
+
 ### Automatic identifiers and default values
 
 ```sql
@@ -261,9 +275,10 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 | `CREATE SEQUENCE` | Independent counter. `NEXTVAL('name')` gives the next number. It advances one by one, or by what `INCREMENT BY` says |
 
 - A `SERIAL` column uses the sequence `TABLE_COLUMN_SEQ`, which is dropped with the table or the column. If you insert the numbers yourself, adjust it afterwards with `ALTER SEQUENCE ... RESTART WITH`.
+- There can be gaps: a number taken in a transaction is not returned on `ROLLBACK`, as in PostgreSQL.
 - To know the number before inserting, ask for it with `SELECT NEXTVAL('productos_id_seq')` and insert it yourself.
 - Only the owner of a sequence or an administrator can use `NEXTVAL`. Inserting into the table does not need that permission.
-- `SERIAL` and `DEFAULT` are set when you create the table or add the column. They cannot be set on a column that already exists.
+- `SERIAL` is set when you create the table or add the column, not on an existing one. `DEFAULT` can be [changed later](#tables-keys-and-indexes).
 - Sequences are 64-bit, and `NEXTVAL` returns a `BIGINT`. A `SERIAL` column runs out at 2,147,483,647: if you expect more rows, use `BIGSERIAL`.
 
 ### Inserting and updating with a query
@@ -356,6 +371,16 @@ SELECT datos ->> 'envio', datos -> 'articulos' ->> 0 FROM pedidos WHERE id = 10;
 
 `->` returns JSON and `->>` returns text. List positions start at 0.
 
+To search quickly by a field, create an index on it:
+
+```sql
+CREATE INDEX por_email ON pedidos (datos ->> 'email');
+CREATE INDEX por_edad ON pedidos (CAST(datos ->> 'edad' AS INT));
+SELECT id FROM pedidos WHERE datos ->> 'email' = 'ana@example.com';
+```
+
+The query must use the same expression as the index, with the same `CAST` if it has one. It can also be `UNIQUE`. Rows without the field count as `NULL`.
+
 ### Built-in functions
 
 | Function | Result |
@@ -382,6 +407,25 @@ ROLLBACK;
 ```
 
 `COMMIT` saves the changes. Without `BEGIN`, each statement is its own transaction.
+
+Several transactions can write at the same time if they change different rows:
+
+- **Same row or same unique key:** the second one waits for the first to finish, up to 10 seconds. Then it continues with the committed value.
+- **Two that wait for each other:** this is detected at once. One is rolled back with an error and the other continues. Retry the one that failed.
+- **What you see:** each statement sees what was committed up to that moment, plus your own changes. This is the `READ COMMITTED` level, the default in PostgreSQL.
+
+If you read a value to change it later, lock the row with `FOR UPDATE`. Nobody can change it between the two statements:
+
+```sql
+BEGIN;
+SELECT total FROM pedidos WHERE id = 11 FOR UPDATE;
+UPDATE pedidos SET total = 90 WHERE id = 11;
+COMMIT;
+```
+
+`FOR UPDATE` does not allow `DISTINCT`, `GROUP BY` or `UNION`, and needs the `UPDATE` permission. With a `JOIN` it locks the rows of every table, and each one must have a primary key. With `LIMIT` it locks every row that matches the `WHERE`.
+
+Creating or changing tables, users or programs waits until no other transaction is writing. If you do it inside a transaction, the others cannot write until it ends. The same happens with one that changes more than 1000 rows.
 
 ## Stored programs
 
@@ -659,12 +703,11 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 ## Limits
 
 - A power cut can lose the last entries of the query log, but not your data.
-- Only one transaction writes at a time; the others wait.
-- A transaction must fit in memory. So must the table, when you add a column with `DEFAULT` or remove one.
+- Transactions share the work statement by statement: while one statement writes, those of other connections wait for it to finish.
+- A transaction can be larger than memory: what does not fit goes to an encrypted temporary file, `gerasql.db-tmp`. The rows changed by a single `UPDATE` or `DELETE` must fit, and so must the table when you add a column with `DEFAULT`, remove one or change its type.
 - If the program was not closed properly, opening reads the whole file to verify it. If it was, each page is verified when it is read.
 - `LIKE 'abc%'` uses the index of the column, like MariaDB. If the pattern starts with `%` or `_`, or comes from a column or variable, it scans the whole table.
-- JSON columns cannot be indexed.
-- The type and the name of a column cannot be changed.
+- An index on JSON covers a single field, and cannot be combined with other columns.
 - A column can be called `case` or `distinct`. If a minus sign, a parenthesis or another name follows, write its table in front: `tabla.distinct - 1`.
 
 ## Development

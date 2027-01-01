@@ -1,12 +1,20 @@
 package com.gerasql.storage;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
+import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.zip.CRC32;
 
@@ -37,16 +45,19 @@ class Wal implements AutoCloseable {
     }
 
     // Añade una transacción y devuelve la posición de cada bloque. No está confirmada hasta llamar a sincronizar
-    Map<Integer, Long> agregar(Map<Integer, byte[]> bloques) throws IOException {
+    // Los bloques se piden de uno en uno: no tienen que caber todos en memoria
+    Map<Integer, Long> agregar(int cantidad, Iterator<Map.Entry<Integer, byte[]>> bloques) throws IOException {
 
         Map<Integer, Long> posiciones = new TreeMap<>();
         CRC32 crc = new CRC32();
         long posicion = fin + HEADER;
 
         // Los bloques se juntan para no hacer una escritura por cada uno
-        ByteBuffer salida = ByteBuffer.allocate(Math.min(bloques.size(), 64) * REGISTRO);
+        ByteBuffer salida = ByteBuffer.allocate(Math.min(cantidad, 64) * REGISTRO);
 
-        for (Map.Entry<Integer, byte[]> bloque : bloques.entrySet()) {
+        while (bloques.hasNext()) {
+
+            Map.Entry<Integer, byte[]> bloque = bloques.next();
 
             if (salida.remaining() < REGISTRO) {
                 posicion = escribir(salida, posicion);
@@ -57,7 +68,7 @@ class Wal implements AutoCloseable {
         }
 
         posicion = escribir(salida, posicion);
-        escribir(ByteBuffer.allocate(HEADER).putInt(FIRMA).putInt(bloques.size()).putLong(crc.getValue()), fin);
+        escribir(ByteBuffer.allocate(HEADER).putInt(FIRMA).putInt(cantidad).putLong(crc.getValue()), fin);
         fin = posicion;
 
         return posiciones;
@@ -85,23 +96,84 @@ class Wal implements AutoCloseable {
         return Pager.leer(canal, posicion, Cifrado.BLOQUE);
     }
 
+    // Dónde está un bloque y cuánto ocupa
+    private record Lugar(long posicion, int cantidad) {
+    }
+
+    // Lee cada bloque al pedirlo: una transacción puede ser más grande que la memoria
+    private final class Bloques extends AbstractMap<Integer, byte[]> {
+
+        private final TreeMap<Integer, Lugar> lugares = new TreeMap<>();
+
+        @Override
+        public byte[] get(Object id) {
+
+            Lugar lugar = lugares.get(id);
+
+            try {
+                return lugar == null ? null : Pager.leer(canal, lugar.posicion(), lugar.cantidad());
+            } catch (IOException e) {
+                throw new UncheckedIOException("No se pudo leer el WAL", e);
+            }
+        }
+
+        @Override
+        public boolean containsKey(Object id) {
+            return lugares.containsKey(id);
+        }
+
+        @Override
+        public Set<Integer> keySet() {
+            return lugares.keySet();
+        }
+
+        @Override
+        public Set<Entry<Integer, byte[]>> entrySet() {
+            return new AbstractSet<>() {
+
+                @Override
+                public Iterator<Entry<Integer, byte[]>> iterator() {
+                    Iterator<Integer> ids = lugares.keySet().iterator();
+                    return new Iterator<>() {
+
+                        @Override
+                        public boolean hasNext() {
+                            return ids.hasNext();
+                        }
+
+                        @Override
+                        public Entry<Integer, byte[]> next() {
+                            Integer id = ids.next();
+                            return Map.entry(id, get(id));
+                        }
+                    };
+                }
+
+                @Override
+                public int size() {
+                    return lugares.size();
+                }
+            };
+        }
+    }
+
     // Cómo quedan las páginas tras todas las transacciones completas; vacío si no hay ninguna
     Map<Integer, byte[]> recuperar() throws IOException {
 
-        Map<Integer, byte[]> paginas = new TreeMap<>();
+        Bloques paginas = new Bloques();
         long posicion = 0;
 
         while (true) {
 
-            Map<Integer, byte[]> transaccion = leerTransaccion(posicion);
+            Bloques transaccion = leerTransaccion(posicion);
 
             // Tras vaciar el archivo podrían reaparecer transacciones viejas: su número no sería el siguiente
             if (transaccion.isEmpty() || !paginas.isEmpty() && !esSiguiente(paginas.get(0), transaccion.get(0))) {
                 return paginas;
             }
 
-            paginas.putAll(transaccion);
-            posicion += HEADER + (long) transaccion.size() * (4 + transaccion.values().iterator().next().length);
+            paginas.lugares.putAll(transaccion.lugares);
+            posicion += HEADER + (long) transaccion.size() * (4 + transaccion.lugares.firstEntry().getValue().cantidad());
         }
     }
 
@@ -110,13 +182,14 @@ class Wal implements AutoCloseable {
                 && Cifrado.contador(encabezado) == Cifrado.contador(anterior) + 1;
     }
 
-    private Map<Integer, byte[]> leerTransaccion(long inicio) throws IOException {
+    private Bloques leerTransaccion(long inicio) throws IOException {
 
         if (archivo.length() < inicio + HEADER) {
-            return Map.of();
+            return new Bloques();
         }
 
-        archivo.seek(inicio);
+        // Con un búfer: son muchas lecturas seguidas
+        DataInputStream archivo = new DataInputStream(new BufferedInputStream(Channels.newInputStream(canal.position(inicio)), 1 << 16));
 
         int firma = archivo.readInt();
         int numPaginas = archivo.readInt();
@@ -126,11 +199,11 @@ class Wal implements AutoCloseable {
         int bloque = firma == FIRMA_SIN_CIFRAR ? Page.SIZE : Cifrado.BLOQUE;
 
         if (firma != FIRMA && firma != FIRMA_SIN_CIFRAR || numPaginas < 0
-                || archivo.length() < inicio + HEADER + (long) numPaginas * (4 + bloque)) {
-            return Map.of();
+                || canal.size() < inicio + HEADER + (long) numPaginas * (4 + bloque)) {
+            return new Bloques();
         }
 
-        Map<Integer, byte[]> paginas = new TreeMap<>();
+        Bloques paginas = new Bloques();
         CRC32 crc = new CRC32();
 
         for (int i = 0; i < numPaginas; i++) {
@@ -139,18 +212,15 @@ class Wal implements AutoCloseable {
             archivo.readFully(registro);
             crc.update(registro);
 
-            ByteBuffer entrada = ByteBuffer.wrap(registro);
-            int pageId = entrada.getInt();
-            byte[] pagina = new byte[bloque];
+            int pageId = ByteBuffer.wrap(registro).getInt();
+            Lugar lugar = new Lugar(inicio + HEADER + (long) i * (4 + bloque) + 4, bloque);
 
-            entrada.get(pagina);
-
-            if (pageId < 0 || paginas.put(pageId, pagina) != null) {
-                return Map.of();
+            if (pageId < 0 || paginas.lugares.put(pageId, lugar) != null) {
+                return new Bloques();
             }
         }
 
-        return crc.getValue() == esperado ? paginas : Map.of();
+        return crc.getValue() == esperado ? paginas : new Bloques();
     }
 
     void vaciar() throws IOException {

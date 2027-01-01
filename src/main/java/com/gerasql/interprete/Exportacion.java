@@ -122,7 +122,9 @@ public final class Exportacion {
             sql.append(indice.primario() ? "ALTER TABLE " + tabla.getTableName() + " ADD PRIMARY KEY "
                             : "CREATE " + (indice.unico() ? "UNIQUE " : "") + "INDEX " + indice.nombre()
                             + " ON " + tabla.getTableName() + " ")
-                    .append(columnas(tabla, indice.columnas())).append(";\n");
+                    .append(indice.ruta() == null ? columnas(tabla, indice.columnas())
+                            : "(" + indice.ruta().texto(tabla.getColumnas().get(indice.columnas().get(0)).getNombre()) + ")")
+                    .append(";\n");
         }
 
         return sql.toString();
