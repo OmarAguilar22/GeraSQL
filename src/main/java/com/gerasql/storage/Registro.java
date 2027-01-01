@@ -56,6 +56,9 @@ public class Registro implements AutoCloseable {
     // De cada archivo. Los checks lo cambian
     static long maximo = 64L << 20;
 
+    // Solo lo decide quien arranca el programa. Lo ya anotado se sigue pudiendo leer. Los checks lo cambian
+    static boolean activo = !"no".equalsIgnoreCase(System.getenv("GERASQL_REGISTRO"));
+
     private static final int MAX_TEXTO = 10_000;
     private static final int CABECERA = 8;
     private static final int NONCE = 12;
@@ -173,6 +176,10 @@ public class Registro implements AutoCloseable {
 
     // error es null si terminó bien. No falla: la instrucción ya se ejecutó
     public void anotar(Instant momento, String usuario, long nanosegundos, String error, String sql) {
+
+        if (!activo) {
+            return;
+        }
 
         String visible = ocultar(sql);
 

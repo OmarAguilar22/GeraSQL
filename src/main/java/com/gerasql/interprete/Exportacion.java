@@ -42,8 +42,8 @@ public final class Exportacion {
                 .forEach(esquema -> trozo.append("CREATE SCHEMA ").append(esquema).append(";\n"));
 
         // Las de las columnas SERIAL se crean con su tabla: solo falta por dónde iban
-        Map<String, Integer> secuencias = new Secuencias(catalog, storage).todas();
-        Map<String, Integer> incrementos = new Secuencias(catalog, storage).incrementos();
+        Map<String, Long> secuencias = new Secuencias(catalog, storage).todas();
+        Map<String, Long> incrementos = new Secuencias(catalog, storage).incrementos();
         StringBuilder reinicios = new StringBuilder();
 
         for (TableSchema tabla : tablas) {
@@ -109,7 +109,8 @@ public final class Exportacion {
 
         for (int k = 0; k < tabla.getColumnas().size(); k++) {
             Column columna = tabla.getColumnas().get(k);
-            partes.add(columna.getNombre() + " " + (columna.esSerial(tabla.getTableName()) ? "SERIAL"
+            partes.add(columna.getNombre() + " " + (columna.esSerial(tabla.getTableName())
+                    ? columna.getTipo().equals("BIGINT") ? "BIGSERIAL" : "SERIAL"
                     : columna.getDeclaracion() + (columna.getDefecto() == null ? "" : " DEFAULT " + columna.getDefecto()))
                     + (tabla.getNoNulas().contains(k) ? " NOT NULL" : ""));
         }

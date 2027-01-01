@@ -227,6 +227,8 @@ flowchart TD
 
 Si cambia cualquier página, cambia el sello. Y al modificar una solo hay que recalcular su camino hacia arriba, no todo el archivo.
 
+Leer la base entera en cada arranque sería lento. Por eso, al cerrar bien, se guarda el resumen de cada página en `gerasql.db-huellas`. Al abrir basta con comprobar que esos resúmenes dan el sello, y cada página se compara con el suyo al leerla. Si el archivo falta, no coincide o el programa se cerró mal, se comprueba todo como antes. Por eso se puede borrar sin peligro.
+
 El registro de consultas va cifrado en archivos aparte, con su propia clave guardada dentro de la base. No usa el WAL: así anotar una lectura no espera al disco.
 
 **Código:** `storage/Registro.java`, `storage/Cifrado.java`, `storage/Credencial.java` y `storage/Merkle.java`. La función `ENCRYPT` está en `interprete/CurvaEliptica.java`.
@@ -259,7 +261,7 @@ Lo que necesita un conector. Los enteros son de 4 bytes, *big-endian*, y un **me
 
 Una **respuesta** son cero o más partes (byte `0` y un mensaje) y un final: byte `1` si fue bien o `2` si falló, un byte que indica si hay una transacción abierta, y un mensaje con el error. Las partes se juntan y se leen por líneas, cada una en JSON:
 
-- Un `SELECT`, un `SHOW` o un cambio con `RETURNING` empieza por las columnas, `[["id","INT"],["nombre","TEXT"]]`, y sigue con una lista por fila, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` y `NULL` llegan como tales. Lo demás es texto, también `DECIMAL`, para no perder dígitos.
+- Un `SELECT`, un `SHOW` o un cambio con `RETURNING` empieza por las columnas, `[["id","INT"],["nombre","TEXT"]]`, y sigue con una lista por fila, `[1,"Ana"]`. `INT`, `BIGINT`, `FLOAT`, `BOOL`, `JSON` y `NULL` llegan como tales. Lo demás es texto, también `DECIMAL`, para no perder dígitos.
 - Lo demás son cadenas con el mensaje del servidor, `"Registros actualizados: 3"`.
 
 ## 10. Programas
@@ -339,7 +341,7 @@ Cuenta otra vez las filas: no falta ninguna.
 
 Las pruebas de `src/test` también enseñan: muestran qué debe pasar en cada caso, y qué debe fallar.
 
-**Ideas para tu primer cambio**, de menos a más difícil: una función `REPLACE`, una función `ROUND`, `EXCEPT` y `ALTER TABLE ... ADD COLUMN`.
+**Ideas para tu primer cambio**, de menos a más difícil: una función `REPLACE`, una función `ROUND`, `EXCEPT` y `ALTER TABLE ... RENAME COLUMN`.
 
 ## 13. Glosario
 

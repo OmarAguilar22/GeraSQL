@@ -48,6 +48,7 @@ public final class QueryResult {
                 .map(valor -> switch (valor) {
                     case null -> "null";
                     case Integer v -> v.toString();
+                    case Long v -> v.toString();
                     case Double v -> v.toString();
                     case Boolean v -> v.toString();
                     case Json v -> v.texto();

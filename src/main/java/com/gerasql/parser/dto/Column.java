@@ -23,8 +23,8 @@ public class Column {
     }
 
     // Un entero que toma su valor de una secuencia propia
-    public static Column serial(String tableName, String nombre) {
-        return new Column(nombre, "INT", "NEXTVAL('" + secuencia(tableName, nombre) + "')");
+    public static Column serial(String tableName, String nombre, String tipo) {
+        return new Column(nombre, tipo, "NEXTVAL('" + secuencia(tableName, nombre) + "')");
     }
 
     public static String secuencia(String tableName, String columna) {
@@ -32,7 +32,7 @@ public class Column {
     }
 
     public boolean esSerial(String tableName) {
-        return serial(tableName, nombre).defecto.equals(defecto);
+        return serial(tableName, nombre, tipo).defecto.equals(defecto);
     }
 
     public String getDefecto() {

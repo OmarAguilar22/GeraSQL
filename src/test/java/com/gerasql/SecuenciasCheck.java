@@ -98,13 +98,15 @@ public class SecuenciasCheck {
         filas("SELECT NEXTVAL('folio')", "1002");
 
         sql("ALTER SEQUENCE folio RESTART WITH 2147483646");
-        filas("SELECT NEXTVAL('folio')", "2147483646");
+        filas("SELECT NEXTVAL('folio'), NEXTVAL('folio'), NEXTVAL('folio')", "2147483646\t2147483647\t2147483648");
+        sql("ALTER SEQUENCE folio RESTART WITH 9223372036854775806");
+        filas("SELECT NEXTVAL('folio')", "9223372036854775806");
         falla("SELECT NEXTVAL('folio')");
         sql("ALTER SEQUENCE folio RESTART WITH 7");
 
         falla("SELECT NEXTVAL('nada')");
         falla("SELECT NEXTVAL(1)");
-        falla("CREATE SEQUENCE x START 99999999999");
+        falla("CREATE SEQUENCE x START 99999999999999999999");
         falla("INSERT INTO SYS_SECUENCIAS VALUES ('X', 1)");
         falla("DROP TABLE SYS_SECUENCIAS");
         sql("CREATE FUNCTION f() RETURNS INT AS BEGIN RETURN NEXTVAL('folio'); END");
