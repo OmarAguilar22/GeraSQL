@@ -703,7 +703,7 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 ## Limits
 
 - A power cut can lose the last entries of the query log, but not your data.
-- Transactions share the work statement by statement: while one statement writes, those of other connections wait for it to finish.
+- Transactions share the work statement by statement: while one statement changes rows, those of other connections wait for it to finish. Saving to disk does not count. Neither does finding the rows of an `UPDATE` or `DELETE` that scans the table, unless its `WHERE` has a subquery or one of your functions.
 - A transaction can be larger than memory: what does not fit goes to an encrypted temporary file, `gerasql.db-tmp`. The rows changed by a single `UPDATE` or `DELETE` must fit, and so must the table when you add a column with `DEFAULT`, remove one or change its type.
 - If the program was not closed properly, opening reads the whole file to verify it. If it was, each page is verified when it is read.
 - `LIKE 'abc%'` uses the index of the column, like MariaDB. If the pattern starts with `%` or `_`, or comes from a column or variable, it scans the whole table.

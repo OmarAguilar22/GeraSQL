@@ -101,6 +101,9 @@ public class Executor implements Conexion {
     // Aumenta cuando pueden cambiar las funciones, procedimientos o triggers
     private long versionRutinas;
 
+    // El último commit que cambió la estructura de una tabla
+    private long ultimoDdl;
+
     // Con qué ranura y contraseña se descifró el archivo
     private String ranura;
     private char[] clave;
@@ -236,6 +239,7 @@ public class Executor implements Conexion {
         // Devuelve el commit que hay que confirmar
         private long escribir(Statement stmt, String sql, Consumer<String> salida, Runnable repetir) {
 
+            Adelantado adelantado = isExclusiva() ? null : adelantar(stmt);
             long limite = System.nanoTime() + TimeUnit.SECONDS.toNanos(ESPERA_TURNO);
             Transaccion suelta = new Transaccion(bloqueos, true);
             boolean solo = !soloCambiaFilas(stmt);
@@ -263,6 +267,12 @@ public class Executor implements Conexion {
                             puerta = true;
                             bloqueos.exigirSolo(actual);
                             actual.hacerExclusiva();
+                        }
+
+                        // Si cambió alguna tabla, lo encontrado puede no servir
+                        if (adelantado != null && ultimoDdl <= adelantado.commit()) {
+                            interprete.setAdelanto(adelantado.adelanto(),
+                                    pageId -> escritura.cambioDesde(pageId, adelantado.commit()));
                         }
 
                         ejecutarInstruccion(stmt, sql, salida);
@@ -294,6 +304,7 @@ public class Executor implements Conexion {
 
                     } finally {
 
+                        interprete.setAdelanto(null, null);
                         confirmarSecuencias();
                         usar(principal);
 
@@ -323,6 +334,43 @@ public class Executor implements Conexion {
                     bloqueos.quitarPuerta();
                 }
             }
+        }
+
+        private record Adelantado(Interprete.Adelanto adelanto, long commit) {
+        }
+
+        // null si no compensa, o si falla: el error saldrá al ejecutar la instrucción
+        private Adelantado adelantar(Statement stmt) {
+
+            if (!(stmt instanceof Update || stmt instanceof Delete)) {
+                return null;
+            }
+
+            try (Pager.Instantanea foto = pager.instantanea()) {
+
+                Catalog leido = lectura(foto).catalog();
+                Interprete.Adelanto adelanto = lector(foto).adelantar(stmt, leido.buscarUsuario(usuario), zona);
+
+                return adelanto == null ? null : new Adelantado(adelanto, foto.commit());
+
+            } catch (RuntimeException e) {
+                return null;
+            } catch (StackOverflowError e) {
+                pager.vaciarCache();
+                return null;
+            }
+        }
+
+        private Interprete lector(Pager.Instantanea foto) {
+
+            Lectura lectura = lectura(foto);
+            Interprete lector = new Interprete(
+                    lectura.catalog(), new StorageEngine(lectura.catalog(), foto, registro), lectura.rutinas()
+            );
+
+            lector.setLimite(limite);
+
+            return lector;
         }
 
         // Pone en uso el motor que corresponde, al día con lo último confirmado
@@ -474,12 +522,7 @@ public class Executor implements Conexion {
                     return;
                 }
 
-                Interprete lector = new Interprete(
-                        lectura.catalog(), new StorageEngine(lectura.catalog(), foto, registro), lectura.rutinas()
-                );
-
-                lector.setLimite(limite);
-                lector.ejecutar(stmt, lectura.catalog().buscarUsuario(usuario), zona, json, salida);
+                lector(foto).ejecutar(stmt, lectura.catalog().buscarUsuario(usuario), zona, json, salida);
 
             } catch (StackOverflowError e) {
                 pager.vaciarCache();
@@ -598,6 +641,7 @@ public class Executor implements Conexion {
     // Los demás motores las leerán otra vez
     private void cambiaronRutinas() {
         versionRutinas++;
+        ultimoDdl = pager.ultimoCommit();
         motor.rutinasLeidas = versionRutinas;
     }
 
