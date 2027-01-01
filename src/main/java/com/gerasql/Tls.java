@@ -12,6 +12,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
@@ -44,6 +45,21 @@ class Tls {
     // keytool viene con Java
     static void crearCertificado(Path destino) throws IOException {
 
+        // keytool no deja elegir los permisos: se crea en una carpeta en la que solo entra su dueño
+        Path carpeta = Files.createTempDirectory(destino.toAbsolutePath().getParent(), "certificado");
+        Path nuevo = carpeta.resolve("p12");
+
+        try {
+            generar(nuevo);
+            Files.move(nuevo, destino);
+        } finally {
+            Files.deleteIfExists(nuevo);
+            Files.delete(carpeta);
+        }
+    }
+
+    private static void generar(Path destino) throws IOException {
+
         Process keytool = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
                 "-genkeypair", "-alias", ALIAS, "-keyalg", "RSA", "-keysize", "3072", "-validity", "3650",
@@ -61,8 +77,8 @@ class Tls {
             throw new IOException(e);
         }
 
-        if (destino.toFile().setReadable(false, false)) {
-            destino.toFile().setReadable(true, true);
+        if (Files.getFileStore(destino).supportsFileAttributeView("posix")) {
+            Files.setPosixFilePermissions(destino, PosixFilePermissions.fromString("rw-------"));
         }
     }
 

@@ -3,6 +3,7 @@ package com.gerasql;
 import jdk.net.ExtendedSocketOptions;
 
 import javax.net.ssl.SSLSocketFactory;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -101,14 +102,21 @@ public class Servidor implements AutoCloseable {
 
                     Socket socket = red.accept();
 
-                    // Detecta equipos que se apagaron sin avisar
-                    socket.setKeepAlive(true);
-                    aceptar(Tls.aceptar(tls, socket, clave), socket.getInetAddress().getHostAddress(), cupoRed);
+                    try {
+                        // Detecta equipos que se apagaron sin avisar
+                        socket.setKeepAlive(true);
+                        aceptar(Tls.aceptar(tls, socket, clave), socket.getInetAddress().getHostAddress(), cupoRed);
+                    } catch (IOException | RuntimeException | Error e) {
+                        descartar(socket, e);
+                    }
                 }
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException | Error e) {
                 if (!red.isClosed()) {
-                    System.err.println("La red dejó de atenderse: " + e.getMessage());
-                    Runtime.getRuntime().halt(2);
+                    try {
+                        System.err.println("La red dejó de atenderse: " + e.getMessage());
+                    } finally {
+                        Runtime.getRuntime().halt(2);
+                    }
                 }
             }
         }, "red");
@@ -124,10 +132,24 @@ public class Servidor implements AutoCloseable {
         try {
             while (true) {
                 SocketChannel socket = servidor.accept();
-                aceptar(new Canal(socket), origenLocal(socket), cupoLocal);
+
+                try {
+                    aceptar(new Canal(socket), origenLocal(socket), cupoLocal);
+                } catch (IOException | RuntimeException | Error e) {
+                    descartar(socket, e);
+                }
             }
         } catch (ClosedChannelException e) {
             // Se llamó a close
+        }
+    }
+
+    // El fallo de una conexión, como no tener memoria para atenderla, no debe detener a las demás
+    private static void descartar(Closeable socket, Throwable error) {
+        try (socket) {
+            System.err.println("Conexión descartada: " + error);
+        } catch (IOException e) {
+            // Ya estaba cerrada
         }
     }
 
@@ -187,7 +209,14 @@ public class Servidor implements AutoCloseable {
         }, "cliente");
 
         hilo.setDaemon(true);
-        hilo.start();
+
+        try {
+            hilo.start();
+        } catch (Error e) {
+            // El sistema no da más hilos
+            dejarDeEntrar(origen, cupo);
+            throw e;
+        }
     }
 
     private void dejarDeEntrar(String origen, Cupo cupo) {
