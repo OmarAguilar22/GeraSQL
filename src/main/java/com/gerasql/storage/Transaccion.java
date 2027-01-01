@@ -80,6 +80,11 @@ public final class Transaccion {
         return necesitaExclusiva;
     }
 
+    // Ni cambió ni tiene bloqueado nada
+    public boolean isVacia() {
+        return recursos.isEmpty() && cambiadas.isEmpty() && borradas.isEmpty() && !exclusiva && !necesitaExclusiva;
+    }
+
     // Quien llama conserva el turno hasta que termine
     public void hacerExclusiva() {
         exclusiva = true;

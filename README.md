@@ -584,6 +584,8 @@ IMPORT DATABASE FROM 'copia.sql';
 
 - The file is created on the computer you connect from, and it **is not encrypted**.
 - It includes tables, data, indexes, keys, programs and jobs. It does not include users or permissions.
+- When importing, everything becomes owned by the administrator who imports. That is why programs and jobs of non-administrators are written as comments: otherwise they would run with administrator permissions. Review them before removing the dashes.
+- Backups made with earlier versions do not have this protection. Review their `CREATE` statements for programs and jobs before importing them.
 - The import is all or nothing, and it must fit in memory.
 
 For an encrypted backup, close the database or stop the service and copy the `.db` file. If you use the server, also copy the key folder, to a different place.
@@ -702,6 +704,8 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Limits
 
+- The server accepts 50 sessions over the network and another 50 from the same computer. Also, 50 connections that have not logged in from each IP, and 200 in total.
+- What a statement that changes data returns cannot exceed 64 million characters. A normal `SELECT` does not have this limit.
 - A power cut can lose the last entries of the query log, but not your data.
 - Transactions share the work statement by statement: while one statement changes rows, those of other connections wait for it to finish. Saving to disk does not count. Neither does finding the rows of an `UPDATE` or `DELETE` that scans the table, unless its `WHERE` has a subquery or one of your functions.
 - A transaction can be larger than memory: what does not fit goes to an encrypted temporary file, `gerasql.db-tmp`. The rows changed by a single `UPDATE` or `DELETE` must fit, and so must the table when you add a column with `DEFAULT`, remove one or change its type.

@@ -503,6 +503,7 @@ public class Main {
             Respaldo.exportar(conexion, archivo);
             System.out.println("Base exportada en " + archivo);
             System.out.println("Los datos van SIN CIFRAR, y no incluye usuarios ni permisos.");
+            System.out.println("Los programas y tareas de quien no es administrador van como comentarios: revísalos antes de activarlos.");
         } else {
             System.out.println("Instrucciones importadas: " + Respaldo.importar(conexion, archivo));
         }
