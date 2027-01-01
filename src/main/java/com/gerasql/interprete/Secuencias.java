@@ -16,7 +16,7 @@ public class Secuencias {
 
     public static final String TABLA = "SYS_SECUENCIAS";
 
-    private static final List<Column> COLUMNAS = List.of(new Column("NOMBRE", "TEXT"), new Column("SIGUIENTE", "INT"));
+    private static final List<Column> COLUMNAS = List.of(new Column("NOMBRE", "TEXT"), new Column("SIGUIENTE", "BIGINT"));
 
     // Solo las que no avanzan de uno en uno. Es otra tabla para no cambiar la de las bases ya creadas
     static final String INCREMENTOS = "SYS_INCREMENTOS";
@@ -42,22 +42,22 @@ public class Secuencias {
     }
 
     // Nombre -> próximo valor
-    public Map<String, Integer> todas() {
+    public Map<String, Long> todas() {
 
         return leer(TABLA);
     }
 
     // Nombre -> cuánto avanza, si no es uno
-    public Map<String, Integer> incrementos() {
+    public Map<String, Long> incrementos() {
         return leer(INCREMENTOS);
     }
 
-    private Map<String, Integer> leer(String tabla) {
+    private Map<String, Long> leer(String tabla) {
 
-        Map<String, Integer> valores = new TreeMap<>();
+        Map<String, Long> valores = new TreeMap<>();
 
         filas(tabla).forEach(u -> valores.put(
-                (String) u.fila().getValores().get(0), (Integer) u.fila().getValores().get(1)));
+                (String) u.fila().getValores().get(0), ((Number) u.fila().getValores().get(1)).longValue()));
 
         return valores;
     }
@@ -74,7 +74,7 @@ public class Secuencias {
     }
 
     // dueno es null si es de los administradores
-    public void crear(String nombre, int inicio, int incremento, String dueno) {
+    public void crear(String nombre, long inicio, int incremento, String dueno) {
 
         String secuencia = nombre.toUpperCase(Locale.ROOT);
 
@@ -82,11 +82,9 @@ public class Secuencias {
             throw new IllegalArgumentException("Ya existe la secuencia " + secuencia);
         }
 
-        if (!catalog.existeTabla(TABLA)) {
-            catalog.crearTabla(new TableSchema(TABLA, COLUMNAS, null));
-        }
+        TableSchema tabla = tabla(inicio);
 
-        storage.insertar(catalog.buscarTabla(TABLA), List.of(secuencia, inicio));
+        storage.insertar(tabla, List.of(secuencia, guardado(tabla, inicio)));
         catalog.cambiarDueno(clave(secuencia), dueno);
 
         if (incremento != 1) {
@@ -99,24 +97,52 @@ public class Secuencias {
         }
     }
 
-    public int siguiente(String nombre) {
+    // Donde cabe valor. En las bases creadas antes de BIGINT la columna es INT: se cambia cuando hace falta
+    private TableSchema tabla(long valor) {
 
-        int valor = (Integer) buscar(nombre).fila().getValores().get(1);
+        if (!catalog.existeTabla(TABLA)) {
+            catalog.crearTabla(new TableSchema(TABLA, COLUMNAS, null));
+        }
 
-        if (valor == Integer.MAX_VALUE) {
+        TableSchema tabla = catalog.buscarTabla(TABLA);
+
+        if (valor == (int) valor || tabla.getColumnas().get(1).getTipo().equals("BIGINT")) {
+            return tabla;
+        }
+
+        Map<String, Long> valores = todas();
+        TableSchema nueva = new TableSchema(TABLA, COLUMNAS, null);
+
+        storage.eliminarTabla(tabla);
+        catalog.crearTabla(nueva);
+        valores.forEach((nombre, siguiente) -> storage.insertar(nueva, List.of(nombre, siguiente)));
+
+        return nueva;
+    }
+
+    private static Object guardado(TableSchema tabla, long valor) {
+        return tabla.getColumnas().get(1).getTipo().equals("INT") ? (Object) (int) valor : (Object) valor;
+    }
+
+    public long siguiente(String nombre) {
+
+        long valor = ((Number) buscar(nombre).fila().getValores().get(1)).longValue();
+
+        if (valor == Long.MAX_VALUE) {
             throw new IllegalArgumentException("La secuencia " + nombre + " se agotó");
         }
 
-        long proximo = (long) valor + incrementos().getOrDefault(nombre.toUpperCase(Locale.ROOT), 1);
-        reiniciar(nombre, (int) Math.min(proximo, Integer.MAX_VALUE));
+        long incremento = incrementos().getOrDefault(nombre.toUpperCase(Locale.ROOT), 1L);
+        reiniciar(nombre, valor > Long.MAX_VALUE - incremento ? Long.MAX_VALUE : valor + incremento);
 
         return valor;
     }
 
-    public void reiniciar(String nombre, int valor) {
+    public void reiniciar(String nombre, long valor) {
+        TableSchema tabla = tabla(valor);
         StorageEngine.Ubicacion fila = buscar(nombre);
-        storage.actualizar(catalog.buscarTabla(TABLA), List.of(fila),
-                List.of(List.of(fila.fila().getValores().get(0), valor)));
+        storage.actualizar(tabla, List.of(fila),
+                List.of(List.of(fila.fila().getValores().get(0), guardado(tabla, valor))));
     }
 
     public void eliminar(String nombre) {

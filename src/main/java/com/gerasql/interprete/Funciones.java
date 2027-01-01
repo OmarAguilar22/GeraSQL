@@ -27,7 +27,7 @@ public final class Funciones {
             Map.entry("CURRENT_DATE", List.of("DATE")),
             Map.entry("GEN_RANDOM_UUID", List.of("UUID")),
             // La calcula Interprete
-            Map.entry("NEXTVAL", List.of("TEXT", "INT")),
+            Map.entry("NEXTVAL", List.of("TEXT", "BIGINT")),
 
             // ENCRYPT necesita la clave pública y DECRYPT la privada
             Map.entry("GEN_KEY_PAIR", List.of("JSON")),
@@ -40,8 +40,8 @@ public final class Funciones {
             // COALESCE y NULLIF las calcula Interprete, que no les exige un tipo
             Map.entry("COALESCE", List.of("")),
             Map.entry("NULLIF", List.of("")),
-            Map.entry("ABS", List.of("INT|DECIMAL|FLOAT", "")),
-            Map.entry("MOD", List.of("INT", "INT", "INT")),
+            Map.entry("ABS", List.of("INT|BIGINT|DECIMAL|FLOAT", "")),
+            Map.entry("MOD", List.of("INT|BIGINT", "INT|BIGINT", "")),
             Map.entry("TRIM", List.of("TEXT", "TEXT")),
             Map.entry("LTRIM", List.of("TEXT", "TEXT")),
             Map.entry("RTRIM", List.of("TEXT", "TEXT")),
@@ -87,6 +87,10 @@ public final class Funciones {
             return tipos.get(0);
         }
 
+        if (nombre.equalsIgnoreCase("MOD")) {
+            return Tipos.comun(tipos.get(0), tipos.get(1));
+        }
+
         // Pasa de hora local a momento y al revés
         return nombre.equals("AT TIME ZONE")
                 ? "TIMESTAMPTZ".equals(tipos.get(0)) ? "TIMESTAMP" : "TIMESTAMPTZ"
@@ -117,14 +121,19 @@ public final class Funciones {
                 case Integer n when n == Integer.MIN_VALUE ->
                         throw new IllegalArgumentException("Resultado fuera de rango para INT: ABS(" + n + ")");
                 case Integer n -> Math.abs(n);
+                case Long n when n == Long.MIN_VALUE ->
+                        throw new IllegalArgumentException("Resultado fuera de rango para BIGINT: ABS(" + n + ")");
+                case Long n -> Math.abs(n);
                 case Double n -> Math.abs(n);
                 default -> ((BigDecimal) a.get(0)).abs();
             };
             case "MOD" -> {
-                if ((Integer) a.get(1) == 0) {
+                long divisor = ((Number) a.get(1)).longValue();
+                if (divisor == 0) {
                     throw new IllegalArgumentException("División entre cero");
                 }
-                yield (Integer) a.get(0) % (Integer) a.get(1);
+                long resto = ((Number) a.get(0)).longValue() % divisor;
+                yield a.get(0) instanceof Long || a.get(1) instanceof Long ? (Object) resto : (Object) (int) resto;
             }
             case "TRIM" -> recortar((String) a.get(0), true, true);
             case "LTRIM" -> recortar((String) a.get(0), true, false);

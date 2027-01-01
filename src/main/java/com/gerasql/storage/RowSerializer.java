@@ -82,6 +82,12 @@ class RowSerializer {
 
         for (Column columna : columnas) {
 
+            // Se guardó antes de añadir esta columna a la tabla
+            if (!entrada.hasRemaining()) {
+                valores.add(null);
+                continue;
+            }
+
             byte donde = entrada.get();
 
             if (donde == 0) {

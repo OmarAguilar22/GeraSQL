@@ -25,7 +25,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 // Todo lo que depende del tipo de un valor. Cada tipo de SQL usa siempre la misma clase de Java:
-// INT Integer, TEXT String, BOOL Boolean, DATE LocalDate, TIMESTAMP LocalDateTime, TIMESTAMPTZ Instant,
+// INT Integer, BIGINT Long, TEXT String, BOOL Boolean, DATE LocalDate, TIMESTAMP LocalDateTime, TIMESTAMPTZ Instant,
 // DECIMAL BigDecimal, FLOAT Double, UUID UUID, JSON Json y BLOB Blob
 public final class Tipos {
 
@@ -55,6 +55,7 @@ public final class Tipos {
     public static String porNombre(String nombre) {
         return switch (nombre) {
             case "INT", "INTEGER" -> "INT";
+            case "BIGINT", "INT8" -> "BIGINT";
             case "DECIMAL", "NUMERIC" -> "DECIMAL";
             case "FLOAT", "DOUBLE", "REAL" -> "FLOAT";
             case "TEXT", "VARCHAR" -> "TEXT";
@@ -74,6 +75,7 @@ public final class Tipos {
         return switch (valor) {
             case null -> null;
             case Integer v -> "INT";
+            case Long v -> "BIGINT";
             case BigDecimal v -> "DECIMAL";
             case Double v -> "FLOAT";
             case String v -> "TEXT";
@@ -94,19 +96,25 @@ public final class Tipos {
     }
 
     public static boolean esNumerico(String tipo) {
-        return "INT".equals(tipo) || "DECIMAL".equals(tipo) || "FLOAT".equals(tipo);
+        return esEntero(tipo) || "DECIMAL".equals(tipo) || "FLOAT".equals(tipo);
+    }
+
+    public static boolean esEntero(String tipo) {
+        return "INT".equals(tipo) || "BIGINT".equals(tipo);
     }
 
     // Tipo en el que se calcula o compara con dos numéricos; null es NULL y vale para cualquiera
     public static String comun(String a, String b) {
         return "FLOAT".equals(a) || "FLOAT".equals(b) ? "FLOAT"
-                : "DECIMAL".equals(a) || "DECIMAL".equals(b) ? "DECIMAL" : "INT";
+                : "DECIMAL".equals(a) || "DECIMAL".equals(b) ? "DECIMAL"
+                : "BIGINT".equals(a) || "BIGINT".equals(b) ? "BIGINT" : "INT";
     }
 
     // Un texto se puede guardar en cualquier columna que no sea numérica si tiene el formato correcto,
-    // y cualquier número en DECIMAL y FLOAT
+    // cualquier número en DECIMAL y FLOAT, y un entero en INT y BIGINT si cabe
     public static Object asignar(Object valor, String tipo, ZoneId zona) {
-        boolean convertible = esNumerico(base(tipo)) ? valor instanceof Number && !tipo.equals("INT")
+        boolean convertible = esEntero(tipo) ? valor instanceof Integer || valor instanceof Long
+                : esNumerico(base(tipo)) ? valor instanceof Number
                 : valor instanceof String;
         return convertible ? convertir(valor, tipo, zona) : valor;
     }
@@ -133,6 +141,12 @@ public final class Tipos {
                         : valor instanceof Boolean b ? (Object) (b ? 1 : 0)
                         : valor instanceof Json j ? (Object) Integer.valueOf(j.texto())
                         : valor instanceof Number n ? (Object) exacto(n).setScale(0, RoundingMode.HALF_UP).intValueExact()
+                        : null;
+
+                case "BIGINT" -> valor instanceof String t ? Long.valueOf(t.strip())
+                        : valor instanceof Boolean b ? (Object) (b ? 1L : 0L)
+                        : valor instanceof Json j ? (Object) Long.valueOf(j.texto())
+                        : valor instanceof Number n ? (Object) exacto(n).setScale(0, RoundingMode.HALF_UP).longValueExact()
                         : null;
 
                 case "DECIMAL" -> {
@@ -217,6 +231,7 @@ public final class Tipos {
         return switch (valor) {
             case BigDecimal v -> v;
             case Integer v -> BigDecimal.valueOf(v);
+            case Long v -> BigDecimal.valueOf(v);
             case Double v -> BigDecimal.valueOf(v);
             // Leer un número de millones de cifras tardaría demasiado
             case String v when v.length() <= 400 -> new BigDecimal(v.strip());
@@ -357,6 +372,7 @@ public final class Tipos {
 
         return switch (a) {
             case Integer v -> v.compareTo((Integer) b);
+            case Long v -> v.compareTo((Long) b);
             case BigDecimal v -> v.compareTo((BigDecimal) b);
             case Double v -> v.compareTo((Double) b);
             case String v -> v.compareTo((String) b);
@@ -385,6 +401,7 @@ public final class Tipos {
 
         byte[] bytes = switch (valor) {
             case Integer v -> ByteBuffer.allocate(4).putInt(v).array();
+            case Long v -> ByteBuffer.allocate(8).putLong(v).array();
             case Double v -> ByteBuffer.allocate(8).putDouble(v).array();
             // Decimales (1) y el número sin la coma (16)
             case BigDecimal v -> {
@@ -423,7 +440,7 @@ public final class Tipos {
         return switch (tipo) {
             case "INT" -> 4;
             case "BOOL" -> 1;
-            case "DATE", "FLOAT" -> 8;
+            case "BIGINT", "DATE", "FLOAT" -> 8;
             case "DECIMAL" -> 17;
             case "UUID" -> 16;
             default -> 12;
@@ -436,6 +453,7 @@ public final class Tipos {
 
         return switch (tipo) {
             case "INT" -> entrada.getInt();
+            case "BIGINT" -> entrada.getLong();
             case "FLOAT" -> entrada.getDouble();
             case "DECIMAL" -> new BigDecimal(new BigInteger(bytes, 1, 16), bytes[0]);
             case "TEXT" -> new String(bytes, StandardCharsets.UTF_8);
@@ -454,6 +472,10 @@ public final class Tipos {
     // CLAVES DE ÍNDICE
     // =====================================
 
+    // Como límite de un rango: lo que empieza por este texto
+    public record Prefijo(String texto) {
+    }
+
     // Escribe bytes que se ordenan igual que comparar, con NULL primero. De un valor largo solo se guardan
     // los primeros maximo bytes y un resumen: sirve para buscarlo exacto. Con esCota se omite el resumen, y
     // así todo lo que empieza igual queda dentro del rango
@@ -465,6 +487,19 @@ public final class Tipos {
         }
 
         salida.write(1);
+
+        // Sin el 0 que marca el final, y todo lo que empieza igual queda dentro del rango
+        if (valor instanceof Prefijo prefijo) {
+
+            ByteArrayOutputStream inicio = new ByteArrayOutputStream();
+
+            for (int i = 0; i < prefijo.texto().length() && inicio.size() <= maximo; i++) {
+                escribirUnidad(inicio, prefijo.texto().charAt(i));
+            }
+
+            salida.write(inicio.toByteArray(), 0, Math.min(inicio.size(), maximo));
+            return;
+        }
 
         if (valor instanceof BigDecimal numero) {
             escribirDecimal(salida, numero.stripTrailingZeros());
