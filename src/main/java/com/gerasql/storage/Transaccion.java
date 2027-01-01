@@ -124,6 +124,18 @@ public final class Transaccion {
         }
     }
 
+    // Un candado de aplicación. Cada uno tiene su Transaccion: así quien lo espera sigue en cuanto se suelta
+    public void tomarCandado(long clave) {
+        bloqueos.tomar(this, "candado " + clave, false, true);
+    }
+
+    // Como bloquearFila, sin quedarse con ella
+    void comprobarFila(StorageEngine.Ubicacion ubicacion) {
+        if (!exclusiva && !cambiadas.containsKey(Lugar.de(ubicacion))) {
+            bloqueos.tomar(this, Lugar.de(ubicacion), false, false);
+        }
+    }
+
     // Las filas que insertó esta transacción no las ve nadie más
     void bloquearFila(StorageEngine.Ubicacion ubicacion) {
         if (!cambiadas.containsKey(Lugar.de(ubicacion))) {

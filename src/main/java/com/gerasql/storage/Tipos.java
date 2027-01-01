@@ -54,10 +54,10 @@ public final class Tipos {
     // null si el nombre no es de ningún tipo
     public static String porNombre(String nombre) {
         return switch (nombre) {
-            case "INT", "INTEGER" -> "INT";
+            case "INT", "INTEGER", "INT4", "INT2", "SMALLINT" -> "INT";
             case "BIGINT", "INT8" -> "BIGINT";
             case "DECIMAL", "NUMERIC" -> "DECIMAL";
-            case "FLOAT", "DOUBLE", "REAL" -> "FLOAT";
+            case "FLOAT", "DOUBLE", "REAL", "FLOAT8", "FLOAT4" -> "FLOAT";
             case "TEXT", "VARCHAR" -> "TEXT";
             case "BOOL", "BOOLEAN" -> "BOOL";
             case "DATE" -> "DATE";

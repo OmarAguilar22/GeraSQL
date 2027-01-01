@@ -47,6 +47,18 @@ public final class Funciones {
             Map.entry("RTRIM", List.of("TEXT", "TEXT")),
             Map.entry("SUBSTRING", List.of("TEXT", "INT", "INT?", "TEXT")),
             Map.entry("LOCATE", List.of("TEXT", "TEXT", "INT?", "INT")),
+            // Las preguntan los programas hechos para PostgreSQL
+            Map.entry("VERSION", List.of("TEXT")),
+            Map.entry("CURRENT_DATABASE", List.of("TEXT")),
+            Map.entry("CURRENT_SCHEMA", List.of("TEXT")),
+            Map.entry("TO_CHAR", List.of("DATE|TIMESTAMP|TIMESTAMPTZ|INT|BIGINT|DECIMAL|FLOAT", "TEXT", "TEXT")),
+            Map.entry("DATE_TRUNC", List.of("TEXT", "DATE|TIMESTAMP|TIMESTAMPTZ", "TIMESTAMP")),
+            // Los candados los lleva la sesión
+            Map.entry("PG_ADVISORY_LOCK", List.of("INT|BIGINT", "TEXT")),
+            Map.entry("PG_ADVISORY_XACT_LOCK", List.of("INT|BIGINT", "TEXT")),
+            Map.entry("PG_TRY_ADVISORY_LOCK", List.of("INT|BIGINT", "BOOL")),
+            Map.entry("PG_TRY_ADVISORY_XACT_LOCK", List.of("INT|BIGINT", "BOOL")),
+            Map.entry("PG_ADVISORY_UNLOCK", List.of("INT|BIGINT", "BOOL")),
             // Las escribe el analizador: con espacios nadie puede crear otra igual
             Map.entry("AT TIME ZONE", List.of("TIMESTAMP|TIMESTAMPTZ", "TEXT", "")),
             Map.entry("ORDER COLLATE", List.of("TEXT", "TEXT", "BLOB")),
@@ -55,10 +67,23 @@ public final class Funciones {
 
     // Las que pueden coincidir con una función que el usuario ya tuviera
     static final Set<String> NUEVAS = Set.of(
-            "COALESCE", "NULLIF", "ABS", "MOD", "TRIM", "LTRIM", "RTRIM", "SUBSTRING", "LOCATE"
+            "COALESCE", "NULLIF", "ABS", "MOD", "TRIM", "LTRIM", "RTRIM", "SUBSTRING", "LOCATE",
+            "TO_CHAR", "DATE_TRUNC", "VERSION", "CURRENT_DATABASE", "CURRENT_SCHEMA"
     );
 
     private Funciones() {
+    }
+
+    // El de un parámetro $1 en esa posición; null si puede ser un texto
+    static String tipoArgumento(String nombre, int k) {
+        List<String> firma = FIRMAS.get(nombre.toUpperCase(Locale.ROOT));
+        List<String> tipos = k < firma.size() - 1 ? List.of(firma.get(k).split("[|?]")) : List.of("TEXT");
+        return tipos.contains("TEXT") ? null : tipos.get(0);
+    }
+
+    // No se puede calcular más veces de las que pide la consulta
+    static boolean tieneEfectos(String nombre) {
+        return nombre.equalsIgnoreCase("NEXTVAL") || nombre.toUpperCase(Locale.ROOT).startsWith("PG_");
     }
 
     static boolean existe(String nombre) {
@@ -89,6 +114,10 @@ public final class Funciones {
 
         if (nombre.equalsIgnoreCase("MOD")) {
             return Tipos.comun(tipos.get(0), tipos.get(1));
+        }
+
+        if (nombre.equalsIgnoreCase("DATE_TRUNC") && "TIMESTAMPTZ".equals(tipos.get(1))) {
+            return "TIMESTAMPTZ";
         }
 
         // Pasa de hora local a momento y al revés
@@ -135,6 +164,11 @@ public final class Funciones {
                 long resto = ((Number) a.get(0)).longValue() % divisor;
                 yield a.get(0) instanceof Long || a.get(1) instanceof Long ? (Object) resto : (Object) (int) resto;
             }
+            case "VERSION" -> "PostgreSQL 15.0 (GeraSQL)";
+            case "CURRENT_DATABASE" -> "gerasql";
+            case "CURRENT_SCHEMA" -> "public";
+            case "TO_CHAR" -> Formatos.texto(a.get(0), (String) a.get(1), zona);
+            case "DATE_TRUNC" -> Formatos.truncar((String) a.get(0), a.get(1), zona);
             case "TRIM" -> recortar((String) a.get(0), true, true);
             case "LTRIM" -> recortar((String) a.get(0), true, false);
             case "RTRIM" -> recortar((String) a.get(0), false, true);

@@ -22,10 +22,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -36,7 +38,8 @@ import java.util.concurrent.TimeUnit;
 // y opcionalmente en una dirección de red con TLS
 public class Servidor implements AutoCloseable {
 
-    private static final int MAX_CONEXIONES = 50;
+    // Sesiones a la vez, por la red y aparte desde el propio equipo. Solo lo decide quien arranca el programa
+    private static final int MAX_CONEXIONES = conexiones(System.getenv("GERASQL_CONEXIONES"));
 
     // Conexiones que aún no iniciaron sesión. Si llegan más, se cierra la que lleva más tiempo
     private static final int MAX_ENTRANDO = 200;
@@ -46,6 +49,19 @@ public class Servidor implements AutoCloseable {
     private static final long FICHA = Duration.ofSeconds(1).toNanos();
 
     private static final int MAX_INTENTOS = 3;
+
+    static int conexiones(String texto) {
+
+        if (texto == null || texto.isBlank()) {
+            return 50;
+        }
+
+        if (!texto.strip().matches("[1-9][0-9]{0,4}")) {
+            throw new IllegalArgumentException("GERASQL_CONEXIONES debe ser un número de 1 a 99999");
+        }
+
+        return Integer.parseInt(texto.strip());
+    }
 
     // Tras varias contraseñas malas seguidas, el usuario espera
     private static final int MAX_FALLOS = 5;
@@ -59,10 +75,10 @@ public class Servidor implements AutoCloseable {
     private final Duration espera;
     private final ServerSocketChannel servidor;
 
-    // null si no se atiende por red
-    private ServerSocket red;
+    // Las direcciones de red que se atienden
+    private final List<ServerSocket> redes = new CopyOnWriteArrayList<>();
 
-    private record Cupo(Set<Canal> entrando, Semaphore sesiones) {
+    private record Cupo(Set<Closeable> entrando, Semaphore sesiones) {
         Cupo() {
             this(Collections.synchronizedSet(new LinkedHashSet<>()), new Semaphore(MAX_CONEXIONES));
         }
@@ -103,7 +119,46 @@ public class Servidor implements AutoCloseable {
 
         SSLSocketFactory tls = Tls.delServidor(certificado);
 
-        red = new ServerSocket();
+        return escuchar(direccion, (socket, origen) -> {
+            Canal canal = Tls.aceptar(tls, socket, clave);
+            aceptar(canal, origen, cupoRed, () -> conversar(canal, origen));
+        });
+    }
+
+    // Para los programas hechos para PostgreSQL. Devuelve el puerto
+    public int escucharPostgres(InetSocketAddress direccion, Path certificado) throws IOException {
+
+        SSLSocketFactory tls = Tls.delServidor(certificado);
+
+        return escuchar(direccion, (socket, origen) -> {
+
+            Postgres conexion = new Postgres(this, socket, tls);
+
+            aceptar(conexion, origen, cupoRed, () -> {
+
+                Executor.Sesion sesion = conexion.entrar(origen);
+
+                return sesion == null ? null : hayLugar -> {
+                    try (sesion) {
+                        if (hayLugar) {
+                            conexion.atender();
+                        } else {
+                            conexion.rechazar("53300", LLENO);
+                        }
+                    }
+                };
+            });
+        });
+    }
+
+    private interface Recepcion {
+        void recibir(Socket socket, String origen) throws IOException;
+    }
+
+    private int escuchar(InetSocketAddress direccion, Recepcion recepcion) throws IOException {
+
+        ServerSocket red = new ServerSocket();
+        redes.add(red);
         red.setReuseAddress(true);
         red.bind(direccion);
 
@@ -116,7 +171,7 @@ public class Servidor implements AutoCloseable {
                     try {
                         // Detecta equipos que se apagaron sin avisar
                         socket.setKeepAlive(true);
-                        aceptar(Tls.aceptar(tls, socket, clave), origenRed(socket.getInetAddress()), cupoRed);
+                        recepcion.recibir(socket, origenRed(socket.getInetAddress()));
                     } catch (IOException | RuntimeException | Error e) {
                         descartar(socket, e);
                     }
@@ -145,7 +200,9 @@ public class Servidor implements AutoCloseable {
                 SocketChannel socket = servidor.accept();
 
                 try {
-                    aceptar(new Canal(socket), origenLocal(socket), cupoLocal);
+                    Canal canal = new Canal(socket);
+                    String origen = origenLocal(socket);
+                    aceptar(canal, origen, cupoLocal, () -> conversar(canal, origen));
                 } catch (IOException | RuntimeException | Error e) {
                     descartar(socket, e);
                 }
@@ -206,19 +263,40 @@ public class Servidor implements AutoCloseable {
         fichas.computeIfPresent(origen, (o, lleno) -> lleno - FICHA);
     }
 
-    private void aceptar(Canal canal, String origen, Cupo cupo) throws IOException {
+    // Lo que pasa después de identificarse, si queda lugar para otra sesión
+    private interface Atencion {
+        void atender(boolean hayLugar) throws IOException;
+    }
+
+    private static final String LLENO = "El servidor ya tiene " + MAX_CONEXIONES + " sesiones abiertas: inténtalo más tarde";
+
+    private Atencion conversar(Canal canal, String origen) throws IOException {
+
+        Entrada entrada = entrar(canal, origen);
+
+        return entrada == null ? null : hayLugar -> {
+            if (hayLugar) {
+                atender(canal, entrada);
+            } else {
+                canal.responder(new Canal.Respuesta(false, false, LLENO));
+            }
+        };
+    }
+
+    // entrar devuelve null si no se identificó
+    private void aceptar(Closeable canal, String origen, Cupo cupo, Operacion<Atencion> entrar) throws IOException {
 
         if (!gastarFicha(origen)) {
             canal.close();
             return;
         }
 
-        Canal antigua = null;
+        Closeable antigua = null;
 
         synchronized (cupo.entrando()) {
 
             if (cupo.entrando().size() >= MAX_ENTRANDO) {
-                Iterator<Canal> primera = cupo.entrando().iterator();
+                Iterator<Closeable> primera = cupo.entrando().iterator();
                 antigua = primera.next();
                 primera.remove();
             }
@@ -229,28 +307,27 @@ public class Servidor implements AutoCloseable {
         Thread hilo = new Thread(() -> {
             try (canal) {
 
-                Entrada entrada;
+                Atencion atencion;
 
                 try {
-                    entrada = entrar(canal, origen);
+                    atencion = entrar.hacer();
                 } finally {
                     cupo.entrando().remove(canal);
                 }
 
-                if (entrada == null) {
+                if (atencion == null) {
                     return;
                 }
 
                 devolverFicha(origen);
 
                 if (!cupo.sesiones().tryAcquire()) {
-                    canal.responder(new Canal.Respuesta(false, false,
-                            "El servidor ya tiene " + MAX_CONEXIONES + " sesiones abiertas: inténtalo más tarde"));
+                    atencion.atender(false);
                     return;
                 }
 
                 try {
-                    atender(canal, entrada);
+                    atencion.atender(true);
                 } finally {
                     cupo.sesiones().release();
                 }
@@ -275,7 +352,7 @@ public class Servidor implements AutoCloseable {
         }
     }
 
-    private record Entrada(Executor.Sesion sesion, boolean json) {
+    private record Entrada(Executor.Sesion sesion, String saludo) {
     }
 
     // Devuelve null si no inició sesión. Si la inició, falta responderle
@@ -283,7 +360,7 @@ public class Servidor implements AutoCloseable {
 
         String saludo = recibir(canal, true, Canal.MAX_CREDENCIAL);
 
-        if (!saludo.equals(Canal.SALUDO_TEXTO) && !saludo.equals(Canal.SALUDO_JSON)) {
+        if (!Set.of(Canal.SALUDO_TEXTO, Canal.SALUDO_JSON, Canal.SALUDO_REPLICA).contains(saludo)) {
 
             canal.responder(new Canal.Respuesta(false, false,
                     "Versión de protocolo no compatible: el servidor usa GeraSQL/1. Actualiza el conector o el servidor"));
@@ -302,7 +379,7 @@ public class Servidor implements AutoCloseable {
             Executor.Sesion sesion = autenticar(usuario, password.toCharArray(), origen);
 
             if (sesion != null) {
-                return new Entrada(sesion, saludo.equals(Canal.SALUDO_JSON));
+                return new Entrada(sesion, saludo);
             }
 
             canal.responder(new Canal.Respuesta(false, false, ""));
@@ -313,8 +390,13 @@ public class Servidor implements AutoCloseable {
 
     private void atender(Canal canal, Entrada entrada) throws IOException {
 
+        if (entrada.saludo().equals(Canal.SALUDO_REPLICA)) {
+            copiar(canal, entrada.sesion());
+            return;
+        }
+
         canal.responder(new Canal.Respuesta(true, false, ""));
-        entrada.sesion().setJson(entrada.json());
+        entrada.sesion().setJson(entrada.saludo().equals(Canal.SALUDO_JSON));
 
         // Al cerrarse deshace la transacción que quedara abierta
         try (Executor.Sesion abierta = entrada.sesion()) {
@@ -324,11 +406,7 @@ public class Servidor implements AutoCloseable {
                 String sql = recibir(canal, abierta.isEnTransaccion(), Canal.MAX_PETICION);
                 Canal.Respuesta respuesta = ejecutar(canal, abierta, sql);
 
-                // El sistema lo vuelve a iniciar, y al abrir se recupera del WAL
-                if (executor.isFallido()) {
-                    System.err.println("Error de escritura: el servidor se detiene");
-                    Runtime.getRuntime().halt(2);
-                }
+                comprobarDisco();
 
                 // Un cliente que no lee la respuesta no debe retener el turno de los demás
                 conEspera(canal, () -> {
@@ -336,6 +414,30 @@ public class Servidor implements AutoCloseable {
                     return null;
                 });
             }
+        }
+    }
+
+    // El sistema lo vuelve a iniciar, y al abrir se recupera del WAL
+    void comprobarDisco() {
+        if (executor.isFallido()) {
+            System.err.println("Error de escritura: el servidor se detiene");
+            Runtime.getRuntime().halt(2);
+        }
+    }
+
+    private void copiar(Canal canal, Executor.Sesion sesion) throws IOException {
+        try (sesion) {
+
+            sesion.exigirAdmin();
+            canal.responder(new Canal.Respuesta(true, false, ""));
+
+            Replica.enviar(sesion, executor.getPager(), canal, accion -> conEspera(canal, () -> {
+                accion.hacer();
+                return null;
+            }));
+
+        } catch (SecurityException e) {
+            canal.responder(new Canal.Respuesta(false, false, e.getMessage()));
         }
     }
 
@@ -376,12 +478,12 @@ public class Servidor implements AutoCloseable {
                 : canal.recibir(maximo);
     }
 
-    private interface Operacion<T> {
+    interface Operacion<T> {
         T hacer() throws IOException;
     }
 
     // Corta la conexión si la operación tarda demasiado
-    private <T> T conEspera(Canal canal, Operacion<T> operacion) throws IOException {
+    <T> T conEspera(Closeable canal, Operacion<T> operacion) throws IOException {
 
         ScheduledFuture<?> cierre = reloj.schedule(() -> {
             canal.close();
@@ -395,7 +497,7 @@ public class Servidor implements AutoCloseable {
         }
     }
 
-    private Executor.Sesion autenticar(String usuario, char[] password, String origen) {
+    Executor.Sesion autenticar(String usuario, char[] password, String origen) {
 
         // Por origen: si no, cualquiera podría bloquear al administrador
         String quien = origen + " " + usuario;
@@ -434,7 +536,7 @@ public class Servidor implements AutoCloseable {
         try {
             servidor.close();
 
-            if (red != null) {
+            for (ServerSocket red : redes) {
                 red.close();
             }
 
