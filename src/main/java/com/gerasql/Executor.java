@@ -12,7 +12,9 @@ import com.gerasql.interprete.Rutinas;
 import com.gerasql.interprete.Secuencias;
 import com.gerasql.lexer.app.Lexer;
 import com.gerasql.lexer.dto.Token;
+import com.gerasql.parser.app.AgregarColumna;
 import com.gerasql.parser.app.AlterTable;
+import com.gerasql.parser.app.QuitarColumna;
 import com.gerasql.parser.app.AlterUser;
 import com.gerasql.parser.app.Bloque;
 import com.gerasql.parser.app.Call;
@@ -767,6 +769,10 @@ public class Executor implements Conexion {
 
             case AlterTable alter -> exigirTabla(actual, alter.tableName());
 
+            case AgregarColumna nueva -> exigirTabla(actual, nueva.tableName());
+
+            case QuitarColumna quitar -> exigirTabla(actual, quitar.tableName());
+
             case Secuencia secuencia -> {
                 if (secuencia.crear()) {
                     exigirCreacion(actual, SystemPrivilege.TABLE);
@@ -889,6 +895,20 @@ public class Executor implements Conexion {
                 Rutinas.impedirSistema(create.tableName());
                 restricciones.crearTabla(create, actual);
                 return "Tabla creada: " + create.tableName();
+            }
+
+            case AgregarColumna nueva -> {
+                Rutinas.impedirSistema(nueva.tableName());
+                return restricciones.agregarColumna(catalog.buscarTabla(nueva.tableName()), nueva, actual)
+                        ? "Tabla modificada: " + nueva.tableName()
+                        : "Ya existe la columna " + nueva.columna().getNombre() + " en " + nueva.tableName();
+            }
+
+            case QuitarColumna quitar -> {
+                Rutinas.impedirSistema(quitar.tableName());
+                return restricciones.quitarColumna(catalog.buscarTabla(quitar.tableName()), quitar)
+                        ? "Tabla modificada: " + quitar.tableName()
+                        : "No existe la columna " + quitar.columna() + " en " + quitar.tableName();
             }
 
             case AlterTable alter -> {

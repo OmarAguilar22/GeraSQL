@@ -57,6 +57,13 @@ public final class Pager implements Paginas, AutoCloseable {
     // Resumen de todas las páginas, para el sello
     private Merkle merkle = new Merkle(List.of());
 
+    // Al cerrar bien se guardan las hojas de merkle en otro archivo, y al abrir basta con que coincidan con el sello.
+    // Entonces cada página se compara con la suya al leerla; null si al abrir se comprobaron todas.
+    // Una página que el WAL cambió ya no está aquí
+    private byte[][] porComprobar;
+
+    private static final int HOJA = 32;
+
     // null si no se usa
     private final Testigo testigo;
 
@@ -420,6 +427,22 @@ public final class Pager implements Paginas, AutoCloseable {
             return false;
         }
 
+        if (nuevos.isEmpty() && llave.firma() == Cifrado.FIRMA) {
+
+            List<byte[]> hojas = leerHojas();
+
+            if (hojas != null) {
+
+                Merkle guardado = Merkle.deHojas(hojas);
+
+                if (llave.selloValido(List.of(guardado.raiz()))) {
+                    porComprobar = hojas.toArray(new byte[0][]);
+                    merkle = guardado;
+                    return true;
+                }
+            }
+        }
+
         List<byte[]> huellas = calcularHuellas(nuevos);
         Merkle calculado = new Merkle(huellas);
 
@@ -429,6 +452,69 @@ public final class Pager implements Paginas, AutoCloseable {
 
         merkle = calculado;
         return true;
+    }
+
+    private Path rutaHojas() {
+        return Path.of(ruta + "-huellas");
+    }
+
+    // null si no hay, o no son de este archivo. No hace falta fiarse de ellas: las comprueba el sello
+    private List<byte[]> leerHojas() {
+
+        try {
+
+            long paginas = archivoBloques() - 1;
+
+            if (!Files.exists(rutaHojas()) || Files.size(rutaHojas()) != paginas * HOJA) {
+                return null;
+            }
+
+            byte[] bytes = Files.readAllBytes(rutaHojas());
+            List<byte[]> hojas = new ArrayList<>();
+
+            for (int i = 0; i < bytes.length; i += HOJA) {
+                hojas.add(Arrays.copyOfRange(bytes, i, i + HOJA));
+            }
+
+            return hojas;
+
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    // Solo si todo está en el archivo. Si falla, al abrir se leerá la base entera
+    private void guardarHojas() {
+
+        if (fallido || !versiones.isEmpty() || cifradoArchivo == null || cifradoArchivo.firma() != Cifrado.FIRMA) {
+            return;
+        }
+
+        List<byte[]> hojas = merkle.hojas();
+        ByteBuffer bytes = ByteBuffer.allocate(hojas.size() * HOJA);
+        hojas.forEach(bytes::put);
+
+        try {
+            if (!Files.exists(rutaHojas())) {
+                crearPrivado(rutaHojas());
+            }
+            Files.write(rutaHojas(), bytes.array());
+        } catch (IOException e) {
+            // Solo sirve para abrir más rápido
+        }
+    }
+
+    private byte[] leerComprobada(int pageId) throws IOException {
+
+        byte[] bloque = leerBloque(pageId + 1);
+        byte[] hoja = porComprobar != null && pageId < porComprobar.length ? porComprobar[pageId] : null;
+
+        if (hoja != null && !Arrays.equals(hoja, Merkle.hoja(pageId, Cifrado.huella(bloque)))) {
+            throw new IllegalStateException(
+                    "El archivo está dañado o fue alterado: la página " + pageId + " no es la de la última transacción");
+        }
+
+        return bloque;
     }
 
     private long archivoBloques() {
@@ -567,7 +653,7 @@ public final class Pager implements Paginas, AutoCloseable {
             if (pagina == null) {
 
                 pagina = Page.soloLectura(version == null
-                        ? cifradoArchivo.descifrarPagina(pageId, leerBloque(pageId + 1))
+                        ? cifradoArchivo.descifrarPagina(pageId, leerComprobada(pageId))
                         : version.cifrado().descifrarPagina(pageId, wal.leer(version.posicion())));
 
                 guardarEnCache(clave, pagina);
@@ -783,6 +869,10 @@ public final class Pager implements Paginas, AutoCloseable {
                     });
                 }
 
+                if (porComprobar != null) {
+                    versiones.keySet().stream().filter(id -> id < porComprobar.length).forEach(id -> porComprobar[id] = null);
+                }
+
                 versiones.clear();
                 cifradoArchivo = cifrado;
                 wal.vaciar();
@@ -913,6 +1003,10 @@ public final class Pager implements Paginas, AutoCloseable {
             if (!fallido && archivo.getChannel().isOpen() && !versiones.isEmpty()) {
                 sucias.clear();
                 aplicarWal();
+            }
+
+            if (archivo.getChannel().isOpen()) {
+                guardarHojas();
             }
         } finally {
             cerrar();

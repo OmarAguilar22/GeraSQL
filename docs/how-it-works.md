@@ -227,6 +227,8 @@ flowchart TD
 
 If any page changes, the seal changes. And when one is modified, only its path upwards is recomputed, not the whole file.
 
+Reading the whole database on every start would be slow. So, when it closes properly, the summary of each page is saved in `gerasql.db-huellas`. On opening, it is enough to check that those summaries give the seal, and each page is compared with its own when it is read. If the file is missing, does not match or the program was not closed properly, everything is verified as before. That is why it is safe to delete.
+
 The query log is encrypted in separate files, with its own key stored inside the database. It does not use the WAL, so recording a read never waits for the disk.
 
 **Code:** `storage/Registro.java`, `storage/Cifrado.java`, `storage/Credencial.java` and `storage/Merkle.java`. The `ENCRYPT` function is in `interprete/CurvaEliptica.java`.
@@ -259,7 +261,7 @@ What a connector needs. Integers are 4 bytes, big-endian, and a **message** is i
 
 A **response** is zero or more parts (byte `0` and a message) and an ending: byte `1` if it succeeded or `2` if it failed, one byte telling whether a transaction is open, and a message with the error. The parts are joined and read line by line, each one in JSON:
 
-- A `SELECT`, a `SHOW` or a change with `RETURNING` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
+- A `SELECT`, a `SHOW` or a change with `RETURNING` starts with the columns, `[["id","INT"],["nombre","TEXT"]]`, followed by one list per row, `[1,"Ana"]`. `INT`, `BIGINT`, `FLOAT`, `BOOL`, `JSON` and `NULL` arrive as such. Everything else is text, including `DECIMAL`, so no digits are lost.
 - Everything else is strings with the server's message, `"Registros actualizados: 3"`.
 
 ## 10. Programs
@@ -339,7 +341,7 @@ Count the rows again: none are missing.
 
 The tests in `src/test` also teach: they show what must happen in each case, and what must fail.
 
-**Ideas for your first change**, from easier to harder: a `REPLACE` function, a `ROUND` function, `EXCEPT` and `ALTER TABLE ... ADD COLUMN`.
+**Ideas for your first change**, from easier to harder: a `REPLACE` function, a `ROUND` function, `EXCEPT` and `ALTER TABLE ... RENAME COLUMN`.
 
 ## 13. Glossary
 

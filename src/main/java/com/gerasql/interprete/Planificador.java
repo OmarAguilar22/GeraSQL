@@ -185,6 +185,14 @@ class Planificador {
                     continue;
                 }
 
+                // LIKE 'abc%': los dos límites del rango son el mismo prefijo
+                if (c.operador().equals("LIKE")) {
+                    if (minimos.putIfAbsent(c.columna(), c.valor()) == null | maximos.putIfAbsent(c.columna(), c.valor()) == null) {
+                        quedan *= RANGO * RANGO;
+                    }
+                    continue;
+                }
+
                 Map<Integer, Supplier<Object>> destino = switch (c.operador()) {
                     case "=" -> iguales;
                     case ">", ">=" -> minimos;

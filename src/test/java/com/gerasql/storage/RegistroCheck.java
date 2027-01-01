@@ -27,6 +27,7 @@ public class RegistroCheck {
             servidor(carpeta);
             danos(carpeta.resolve("c.db"));
             limite(carpeta.resolve("d.db"));
+            apagado(carpeta.resolve("e.db"));
         } finally {
             try (var archivos = Files.list(carpeta)) {
                 for (Path archivo : archivos.toList()) {
@@ -37,6 +38,18 @@ public class RegistroCheck {
         }
 
         System.out.println("OK");
+    }
+
+    private static void apagado(Path db) throws Exception {
+        try (Executor executor = new Executor(db)) {
+            executor.crearAdministrador("admin", ADMIN);
+            executor.execute("SELECT 111");
+            Registro.activo = false;
+            executor.execute("SELECT 222");
+            Registro.activo = true;
+            String anotado = executor.execute("SELECT CONSULTA FROM SYS_LOG");
+            comprobar(anotado.contains("SELECT 111") && !anotado.contains("SELECT 222"), "apagado no debe anotar");
+        }
     }
 
     private static void ocultar() {

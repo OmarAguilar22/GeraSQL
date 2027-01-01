@@ -5,11 +5,14 @@ import com.gerasql.catalog.ForeignKey;
 import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
 import com.gerasql.catalog.User;
+import com.gerasql.parser.app.AgregarColumna;
 import com.gerasql.parser.app.CreateTable;
+import com.gerasql.parser.app.QuitarColumna;
 import com.gerasql.parser.dto.Column;
 import com.gerasql.parser.dto.Constraint;
 import com.gerasql.parser.dto.Privilege;
 import com.gerasql.storage.StorageEngine;
+import com.gerasql.storage.Tipos;
 
 import java.util.HashSet;
 import java.util.List;
@@ -47,23 +50,50 @@ public class Restricciones {
         create.noNulas().forEach(columna -> schema.getNoNulas().add(schema.indiceColumna(columna)));
         catalog.crearTabla(schema);
 
-        for (Column columna : schema.getColumnas()) {
-
-            if (columna.esSerial(schema.getTableName())) {
-                new Secuencias(catalog, storage).crear(
-                        Column.secuencia(schema.getTableName(), columna.getNombre()), 1, 1, schema.getDueno());
-            }
-
-            if (columna.getDefecto() != null) {
-                interprete.comprobarDefecto(schema, columna);
-            }
-        }
+        schema.getColumnas().forEach(columna -> prepararDefecto(schema, columna));
 
         // Las claves foráneas al final: pueden apuntar a la PRIMARY KEY de la misma tabla
         create.restricciones().stream().filter(Constraint.Index.class::isInstance)
                 .forEach(r -> agregar(schema, r, usuario));
         create.restricciones().stream().filter(Constraint.ForeignKey.class::isInstance)
                 .forEach(r -> agregar(schema, r, usuario));
+    }
+
+    private void prepararDefecto(TableSchema schema, Column columna) {
+
+        if (columna.esSerial(schema.getTableName())) {
+            new Secuencias(catalog, storage).crear(
+                    Column.secuencia(schema.getTableName(), columna.getNombre()), 1, 1, schema.getDueno());
+        }
+
+        if (columna.getDefecto() != null) {
+            interprete.comprobarDefecto(schema, columna);
+        }
+    }
+
+    // false si ya estaba y se pidió IF NOT EXISTS
+    public boolean agregarColumna(TableSchema schema, AgregarColumna nueva, User usuario) {
+
+        Column columna = nueva.columna();
+
+        if (nueva.siNoExiste() && schema.getColumnas().stream()
+                .anyMatch(c -> c.getNombre().equalsIgnoreCase(columna.getNombre()))) {
+            return false;
+        }
+
+        schema.agregarColumna(columna);
+        catalog.guardar();
+        prepararDefecto(schema, columna);
+
+        // Sin DEFAULT no hay nada que escribir: las filas que ya están se leen con NULL
+        if (columna.getDefecto() != null) {
+            interprete.rellenar(schema, columna);
+        }
+
+        nueva.noNulas().forEach(nombre -> cambiarNoNula(schema, new Constraint.NoNula(nombre, true)));
+        nueva.restricciones().forEach(r -> agregar(schema, r, usuario));
+
+        return true;
     }
 
     // Las demás tablas con una clave foránea hacia esta
@@ -189,8 +219,11 @@ public class Restricciones {
         }
 
         for (int k = 0; k < columnas.size(); k++) {
-            if (!schema.getColumnas().get(columnas.get(k)).getTipo()
-                    .equals(padre.getColumnas().get(referencias.get(k)).getTipo())) {
+
+            String tipo = schema.getColumnas().get(columnas.get(k)).getTipo();
+            String referido = padre.getColumnas().get(referencias.get(k)).getTipo();
+
+            if (!tipo.equals(referido) && !(Tipos.esEntero(tipo) && Tipos.esEntero(referido))) {
                 throw new IllegalArgumentException("La clave foránea y sus referencias deben ser del mismo tipo");
             }
         }
@@ -230,7 +263,12 @@ public class Restricciones {
         }
 
         schema.getIndices().remove(indice);
+        comprobarIndicesDeForaneas();
+        storage.eliminarIndice(indice);
+        catalog.guardar();
+    }
 
+    private void comprobarIndicesDeForaneas() {
         for (TableSchema tabla : catalog.getSchemas().values()) {
             for (ForeignKey foranea : tabla.getForaneas()) {
                 if (!tieneIndice(tabla, foranea.columnas(), false)
@@ -239,9 +277,51 @@ public class Restricciones {
                 }
             }
         }
+    }
 
-        storage.eliminarIndice(indice);
+    // false si no estaba y se pidió IF EXISTS. Se van con ella sus índices, sus claves foráneas y su secuencia
+    public boolean quitarColumna(TableSchema schema, QuitarColumna quitar) {
+
+        if (quitar.siExiste() && schema.getColumnas().stream()
+                .noneMatch(c -> c.getNombre().equalsIgnoreCase(quitar.columna()))) {
+            return false;
+        }
+
+        int k = schema.indiceColumna(quitar.columna());
+        Column columna = schema.getColumnas().get(k);
+        String nombre = schema.getTableName();
+
+        if (schema.getColumnas().size() == 1) {
+            throw new IllegalArgumentException("No se puede quitar la única columna de " + nombre);
+        }
+
+        schema.getForaneas().removeIf(f -> f.columnas().contains(k));
+
+        for (TableSchema tabla : catalog.getSchemas().values()) {
+
+            if (tabla.getForaneas().stream().anyMatch(f -> f.tabla().equals(nombre) && f.referencias().contains(k))) {
+                throw new IllegalArgumentException(
+                        tabla.getTableName() + " tiene una clave foránea hacia " + nombre + "." + columna.getNombre());
+            }
+
+            tabla.getForaneas().replaceAll(f -> new ForeignKey(
+                    tabla == schema ? sinColumna(f.columnas(), k) : f.columnas(), f.tabla(),
+                    f.tabla().equals(nombre) ? sinColumna(f.referencias(), k) : f.referencias(), f.cascada()));
+        }
+
+        storage.quitarColumna(schema, k);
+        comprobarIndicesDeForaneas();
         catalog.guardar();
+
+        if (columna.esSerial(nombre)) {
+            new Secuencias(catalog, storage).eliminar(Column.secuencia(nombre, columna.getNombre()));
+        }
+
+        return true;
+    }
+
+    private static List<Integer> sinColumna(List<Integer> columnas, int k) {
+        return columnas.stream().map(c -> TableSchema.sinColumna(c, k)).toList();
     }
 
     private static boolean tieneIndice(TableSchema schema, List<Integer> columnas, boolean unico) {

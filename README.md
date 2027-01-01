@@ -191,6 +191,7 @@ To write a quote inside a text, double it.
 | Type | Also | Contents |
 |---|---|---|
 | `INT` | `INTEGER` | 32-bit integer |
+| `BIGINT` | `INT8` | 64-bit integer: up to 9,223,372,036,854,775,807 |
 | `DECIMAL(p,s)` | `NUMERIC` | Exact, up to 38 digits. Use it for money |
 | `FLOAT` | `DOUBLE`, `REAL` | Approximate, 64-bit |
 | `TEXT` | `VARCHAR` | Unicode text |
@@ -199,7 +200,7 @@ To write a quote inside a text, double it.
 | `DATE` | | `'2024-05-10'` |
 | `TIMESTAMP` | | Date and time without a zone |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Exact moment, shown in the session's time zone |
-| `SERIAL` | | `INT` that [increases by itself](#automatic-identifiers-and-default-values) |
+| `SERIAL`, `BIGSERIAL` | | `INT` or `BIGINT` that [increases by itself](#automatic-identifiers-and-default-values) |
 | `UUID` | | `GEN_RANDOM_UUID()` creates one |
 | `JSON` | `JSONB` | Validated when stored |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
@@ -219,6 +220,20 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 To add keys to an existing table, use `ALTER TABLE t ADD PRIMARY KEY (column)` and `ALTER TABLE t ADD FOREIGN KEY (column) REFERENCES other (column)`.
+
+You can also add and remove columns:
+
+```sql
+ALTER TABLE clientes ADD COLUMN puntos BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE clientes ADD COLUMN IF NOT EXISTS nota TEXT;
+ALTER TABLE clientes DROP COLUMN nota;
+```
+
+- The new column goes at the end and accepts the same as in `CREATE TABLE`: `DEFAULT`, `NOT NULL`, `UNIQUE`, `REFERENCES`, `SERIAL`...
+- Without `DEFAULT` it is immediate, even on a huge table: existing rows get `NULL`. With `DEFAULT`, every row is rewritten.
+- `NOT NULL` without `DEFAULT` fails if the table already has rows.
+- `DROP COLUMN` rewrites the table and also removes the indexes and foreign keys of that column. It fails if another table points to it. It does not check views, functions or triggers: the ones that use it will fail when they run.
+- A foreign key can join `INT` with `BIGINT`.
 
 ### Automatic identifiers and default values
 
@@ -240,15 +255,16 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 
 | Option | What it does |
 |---|---|
-| `SERIAL` | Integer that increases by itself: 1, 2, 3... Includes `NOT NULL`, but not `PRIMARY KEY` |
+| `SERIAL`, `BIGSERIAL` | Integer that increases by itself: 1, 2, 3... Includes `NOT NULL`, but not `PRIMARY KEY` |
 | `DEFAULT value` | Value used when the column is not named. Accepts values, arithmetic and system functions |
 | `NOT NULL` | Rejects `NULL`. Add or remove it later with `ALTER COLUMN c SET NOT NULL` or `DROP NOT NULL` |
 | `CREATE SEQUENCE` | Independent counter. `NEXTVAL('name')` gives the next number. It advances one by one, or by what `INCREMENT BY` says |
 
-- A `SERIAL` column uses the sequence `TABLE_COLUMN_SEQ`, which is dropped with the table. If you insert the numbers yourself, adjust it afterwards with `ALTER SEQUENCE ... RESTART WITH`.
+- A `SERIAL` column uses the sequence `TABLE_COLUMN_SEQ`, which is dropped with the table or the column. If you insert the numbers yourself, adjust it afterwards with `ALTER SEQUENCE ... RESTART WITH`.
 - To know the number before inserting, ask for it with `SELECT NEXTVAL('productos_id_seq')` and insert it yourself.
 - Only the owner of a sequence or an administrator can use `NEXTVAL`. Inserting into the table does not need that permission.
-- `SERIAL` and `DEFAULT` can only be set when the table is created.
+- `SERIAL` and `DEFAULT` are set when you create the table or add the column. They cannot be set on a column that already exists.
+- Sequences are 64-bit, and `NEXTVAL` returns a `BIGINT`. A `SERIAL` column runs out at 2,147,483,647: if you expect more rows, use `BIGSERIAL`.
 
 ### Inserting and updating with a query
 
@@ -511,6 +527,7 @@ SELECT momento, consulta, error FROM SYS_LOG WHERE usuario = 'ANA' AND error IS 
 - Statements rejected for lack of permission are recorded too. Logins are not.
 - In a database created with an earlier version, it turns on by itself when you open it.
 - It adds about 8 microseconds to each statement. You notice it in very short reads inside the same program: in one test they went from 155,000 to 67,000 per second. Changes took the same time.
+- **You can turn it off** by starting GeraSQL with the environment variable `GERASQL_REGISTRO=no`: with Docker, `-e GERASQL_REGISTRO=no`; as a Linux service, run `sudo systemctl edit gerasql`, add `[Service]` and below it `Environment=GERASQL_REGISTRO=no`, and restart. Without the log you cannot know who did what.
 
 ## Backups
 
@@ -641,12 +658,13 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Limits
 
-- The query log is always on: it cannot be turned off. A power cut can lose its last entries, but not your data.
+- A power cut can lose the last entries of the query log, but not your data.
 - Only one transaction writes at a time; the others wait.
-- A transaction must fit in memory.
-- Opening the database reads the whole file to verify it.
-- `LIKE` scans the whole table. JSON columns cannot be indexed.
-- Columns cannot be added to or removed from a table that already exists.
+- A transaction must fit in memory. So must the table, when you add a column with `DEFAULT` or remove one.
+- If the program was not closed properly, opening reads the whole file to verify it. If it was, each page is verified when it is read.
+- `LIKE 'abc%'` uses the index of the column, like MariaDB. If the pattern starts with `%` or `_`, or comes from a column or variable, it scans the whole table.
+- JSON columns cannot be indexed.
+- The type and the name of a column cannot be changed.
 - A column can be called `case` or `distinct`. If a minus sign, a parenthesis or another name follows, write its table in front: `tabla.distinct - 1`.
 
 ## Development

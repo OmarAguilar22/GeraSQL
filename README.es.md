@@ -189,6 +189,7 @@ Una comilla dentro de un texto se escribe doble.
 | Tipo | También | Contenido |
 |---|---|---|
 | `INT` | `INTEGER` | Entero de 32 bits |
+| `BIGINT` | `INT8` | Entero de 64 bits: hasta 9 223 372 036 854 775 807 |
 | `DECIMAL(p,s)` | `NUMERIC` | Exacto, hasta 38 dígitos. Para dinero |
 | `FLOAT` | `DOUBLE`, `REAL` | Aproximado, 64 bits |
 | `TEXT` | `VARCHAR` | Texto Unicode |
@@ -197,7 +198,7 @@ Una comilla dentro de un texto se escribe doble.
 | `DATE` | | `'2024-05-10'` |
 | `TIMESTAMP` | | Fecha y hora sin zona |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Momento exacto, se muestra en la zona de la sesión |
-| `SERIAL` | | `INT` que [aumenta solo](#identificadores-automáticos-y-valores-por-defecto) |
+| `SERIAL`, `BIGSERIAL` | | `INT` o `BIGINT` que [aumenta solo](#identificadores-automáticos-y-valores-por-defecto) |
 | `UUID` | | `GEN_RANDOM_UUID()` crea uno |
 | `JSON` | `JSONB` | Se comprueba al guardarlo |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
@@ -217,6 +218,20 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 A una tabla que ya existe se le añaden claves con `ALTER TABLE t ADD PRIMARY KEY (columna)` y `ALTER TABLE t ADD FOREIGN KEY (columna) REFERENCES otra (columna)`.
+
+También se le añaden y quitan columnas:
+
+```sql
+ALTER TABLE clientes ADD COLUMN puntos BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE clientes ADD COLUMN IF NOT EXISTS nota TEXT;
+ALTER TABLE clientes DROP COLUMN nota;
+```
+
+- La columna nueva va al final y admite lo mismo que en `CREATE TABLE`: `DEFAULT`, `NOT NULL`, `UNIQUE`, `REFERENCES`, `SERIAL`...
+- Sin `DEFAULT` es inmediato, aunque la tabla sea enorme: las filas que ya estaban quedan con `NULL`. Con `DEFAULT` se reescriben todas.
+- `NOT NULL` sin `DEFAULT` falla si la tabla ya tiene filas.
+- `DROP COLUMN` reescribe la tabla y quita también los índices y claves foráneas de esa columna. Falla si otra tabla apunta a ella. No revisa vistas, funciones ni triggers: los que la usen fallarán al ejecutarse.
+- Una clave foránea puede unir `INT` con `BIGINT`.
 
 ### Identificadores automáticos y valores por defecto
 
@@ -238,15 +253,16 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 
 | Opción | Qué hace |
 |---|---|
-| `SERIAL` | Entero que aumenta solo: 1, 2, 3... Incluye `NOT NULL`, pero no `PRIMARY KEY` |
+| `SERIAL`, `BIGSERIAL` | Entero que aumenta solo: 1, 2, 3... Incluye `NOT NULL`, pero no `PRIMARY KEY` |
 | `DEFAULT valor` | Valor si no se indica la columna. Admite valores, cuentas y funciones del sistema |
 | `NOT NULL` | No admite `NULL`. Se pone o quita después con `ALTER COLUMN c SET NOT NULL` o `DROP NOT NULL` |
 | `CREATE SEQUENCE` | Contador independiente. `NEXTVAL('nombre')` da el siguiente número. Avanza de uno en uno, o lo que diga `INCREMENT BY` |
 
-- Una columna `SERIAL` usa la secuencia `TABLA_COLUMNA_SEQ`, que se borra con la tabla. Si insertas tú los números, ajústala después con `ALTER SEQUENCE ... RESTART WITH`.
+- Una columna `SERIAL` usa la secuencia `TABLA_COLUMNA_SEQ`, que se borra con la tabla o la columna. Si insertas tú los números, ajústala después con `ALTER SEQUENCE ... RESTART WITH`.
 - Para conocer el número antes de insertar, pídelo con `SELECT NEXTVAL('productos_id_seq')` e insértalo tú.
 - Solo el dueño de una secuencia o un administrador puede usar `NEXTVAL`. Para insertar en la tabla no hace falta ese permiso.
-- `SERIAL` y `DEFAULT` solo se pueden poner al crear la tabla.
+- `SERIAL` y `DEFAULT` se ponen al crear la tabla o añadir la columna. A una columna que ya existe no se le pueden poner.
+- Las secuencias son de 64 bits, y `NEXTVAL` devuelve un `BIGINT`. Una columna `SERIAL` se agota en 2 147 483 647: si esperas más filas, usa `BIGSERIAL`.
 
 ### Insertar y actualizar con una consulta
 
@@ -509,6 +525,7 @@ SELECT momento, consulta, error FROM SYS_LOG WHERE usuario = 'ANA' AND error IS 
 - También se anotan las consultas rechazadas por falta de permisos. Los inicios de sesión no.
 - En una base creada con una versión anterior, se activa solo al abrirla.
 - Añade unos 8 microsegundos a cada consulta. Se nota en lecturas muy cortas dentro del mismo programa: en una prueba bajaron de 155 000 a 67 000 por segundo. Los cambios tardaron lo mismo.
+- **Se puede apagar** arrancando GeraSQL con la variable de entorno `GERASQL_REGISTRO=no`: con Docker, `-e GERASQL_REGISTRO=no`; como servicio de Linux, `sudo systemctl edit gerasql`, añade `[Service]` y debajo `Environment=GERASQL_REGISTRO=no`, y reinicia. Sin registro no podrás saber quién hizo qué.
 
 ## Copias de seguridad
 
@@ -639,12 +656,13 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Límites
 
-- El registro de consultas está siempre activo: no se puede apagar. Un corte de luz puede perder sus últimas anotaciones, pero no los datos.
+- Un corte de luz puede perder las últimas anotaciones del registro de consultas, pero no los datos.
 - Escribe una sola transacción a la vez; las demás esperan.
-- Una transacción debe caber en memoria.
-- Al abrir, se lee el archivo entero para comprobarlo.
-- `LIKE` recorre toda la tabla. Las columnas JSON no admiten índice.
-- No se pueden añadir ni quitar columnas a una tabla ya creada.
+- Una transacción debe caber en memoria. También la tabla, al añadir una columna con `DEFAULT` o quitar una.
+- Si el programa no se cerró bien, al abrir se lee el archivo entero para comprobarlo. Si se cerró bien, cada página se comprueba al leerla.
+- `LIKE 'abc%'` usa el índice de la columna, como en MariaDB. Si el patrón empieza por `%` o `_`, o sale de una columna o variable, recorre toda la tabla.
+- Las columnas JSON no admiten índice.
+- No se puede cambiar el tipo ni el nombre de una columna.
 - Una columna se puede llamar `case` o `distinct`. Si detrás va un signo menos, un paréntesis u otro nombre, escribe su tabla delante: `tabla.distinct - 1`.
 
 ## Desarrollo

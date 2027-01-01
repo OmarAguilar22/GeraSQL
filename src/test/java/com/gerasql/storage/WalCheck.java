@@ -28,6 +28,7 @@ public class WalCheck {
             Files.deleteIfExists(wal);
             Files.deleteIfExists(db);
             Files.deleteIfExists(Path.of(db + "-log1"));
+            Files.deleteIfExists(Path.of(db + "-huellas"));
             Files.delete(carpeta);
         }
 

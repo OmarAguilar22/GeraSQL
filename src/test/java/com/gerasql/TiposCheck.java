@@ -266,6 +266,7 @@ public class TiposCheck {
         }
 
         filas("SELECT COUNT(*) FROM k WHERE s LIKE '%'", "9");
+        likeConIndice();
         filas("SELECT COUNT(*) FROM k WHERE s NOT LIKE 'cam%'", "7");
         filas("SELECT id FROM k WHERE LOWER(UNACCENT(s)) LIKE LOWER('CAMION')", "0");
         falla("SELECT id FROM k WHERE id LIKE '1%'");
@@ -374,6 +375,37 @@ public class TiposCheck {
 
     private static String sql(String consulta) {
         return executor.execute(consulta);
+    }
+
+    // Con índice debe encontrar lo mismo que sin él
+    private static void likeConIndice() {
+
+        String largo = "largo".repeat(190);
+
+        sql("CREATE TABLE li (id SERIAL, a TEXT, b TEXT)");
+        for (String texto : new String[]{"abc", "abd", "ab", "abcd", "aBc", "ab%c", "ab_c", "a\\b", "ñandú", "ñ", "😀x", "", " ab", largo + "1", largo + "2"}) {
+            for (int i = 0; i < 10; i++) {
+                sql("INSERT INTO li (a, b) VALUES ('" + texto + "', '" + texto + "')");
+            }
+        }
+        sql("INSERT INTO li (a, b) VALUES (NULL, NULL)");
+        sql("CREATE INDEX li_b ON li (b)");
+
+        for (String patron : new String[]{"ab%", "abc", "ab_", "ab\\%%", "ab\\_c", "a\\\\%", "ñ%", "😀%", "zz%", "%b%", "_b%", "",
+                largo + "%", largo + "1", "largo%2"}) {
+            filas("SELECT id FROM li WHERE b LIKE '" + patron + "' ORDER BY id",
+                    sql("SELECT id FROM li WHERE a LIKE '" + patron + "' ORDER BY id").lines().skip(2).map(String::strip).toArray(String[]::new));
+        }
+
+        filas("SELECT COUNT(*) FROM li WHERE b LIKE 'ab!%%' ESCAPE '!'", "10");
+        filas("SELECT COUNT(*) FROM li WHERE b LIKE 'ab%' AND b > 'abc' AND b < 'abd'", "10");
+        filas("SELECT COUNT(*) FROM li WHERE b NOT LIKE 'ab%'", "90");
+        if (!sql("EXPLAIN SELECT id FROM li WHERE b LIKE 'ab' || '%'").contains("índice li_b por b")) {
+            throw new AssertionError("LIKE no usa bien el índice");
+        }
+        if (!sql("EXPLAIN SELECT id FROM li WHERE b LIKE '%b'").contains("toda la tabla")) {
+            throw new AssertionError("LIKE no usa bien el índice");
+        }
     }
 
     private static void filas(String consulta, String... esperadas) {
