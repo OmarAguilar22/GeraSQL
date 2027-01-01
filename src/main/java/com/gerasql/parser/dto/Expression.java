@@ -32,7 +32,18 @@ public sealed interface Expression {
     }
 
     // COUNT, SUM, AVG, MIN o MAX. argumento es null en COUNT(*)
-    record Agregado(String funcion, Expression argumento) implements Expression {
+    record Agregado(String funcion, boolean distinto, Expression argumento) implements Expression {
+    }
+
+    // CASE. operando es null si cada WHEN lleva su propia condición
+    record Caso(Expression operando, List<Rama> ramas, Expression sino) implements Expression {
+
+        public record Rama(Expression cuando, Expression entonces) {
+        }
+    }
+
+    // BETWEEN de algo que no es una columna: se calcula una sola vez
+    record Entre(Expression expresion, Expression desde, Expression hasta) implements Expression {
     }
 
     record Subconsulta(Select select) implements Expression {
