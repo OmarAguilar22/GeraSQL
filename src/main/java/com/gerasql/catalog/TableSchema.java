@@ -12,7 +12,7 @@ import java.util.TreeSet;
 public class TableSchema {
 
     private final String tableName;
-    private final List<Column> columnas;
+    private List<Column> columnas;
 
     // null si la creó un administrador
     private final String dueno;
@@ -28,6 +28,13 @@ public class TableSchema {
 
     public TableSchema(String tableName, List<Column> columnas, String dueno) {
 
+        this.tableName = tableName;
+        this.dueno = dueno;
+        setColumnas(columnas);
+    }
+
+    private void setColumnas(List<Column> columnas) {
+
         Set<String> nombres = new HashSet<>();
 
         for (Column columna : columnas) {
@@ -38,9 +45,31 @@ public class TableSchema {
             }
         }
 
-        this.tableName = tableName;
         this.columnas = List.copyOf(columnas);
-        this.dueno = dueno;
+    }
+
+    // Al final. En las filas que ya están vale NULL, sin reescribirlas
+    public void agregarColumna(Column columna) {
+        List<Column> todas = new ArrayList<>(columnas);
+        todas.add(columna);
+        setColumnas(todas);
+    }
+
+    // Sus índices ya no deben estar: se crean otra vez con las posiciones nuevas
+    public void quitarColumna(int k) {
+
+        List<Column> quedan = new ArrayList<>(columnas);
+        quedan.remove(k);
+        setColumnas(quedan);
+
+        List<Integer> obligatorias = noNulas.stream().filter(c -> c != k).map(c -> sinColumna(c, k)).toList();
+        noNulas.clear();
+        noNulas.addAll(obligatorias);
+    }
+
+    // La posición que tiene c cuando se quita k
+    public static int sinColumna(int c, int k) {
+        return c > k ? c - 1 : c;
     }
 
     public String getTableName() {

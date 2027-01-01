@@ -269,19 +269,19 @@ public class Parser {
                     case "SEQUENCE" -> {
                         advance();
                         String nombre = identificador();
-                        int inicio = avanzarSiPalabra("START") ? parseInicio() : 1;
-                        int incremento = 1;
+                        long inicio = avanzarSiPalabra("START") ? parseInicio() : 1;
+                        long incremento = 1;
 
                         if (avanzarSiPalabra("INCREMENT")) {
                             expectPalabra("BY");
                             incremento = parseInicio();
                         }
 
-                        if (incremento < 1) {
-                            throw error("INCREMENT BY debe ser mayor que cero");
+                        if (incremento < 1 || incremento > Integer.MAX_VALUE) {
+                            throw error("INCREMENT BY debe ser un INT mayor que cero");
                         }
 
-                        yield new Secuencia(true, nombre, inicio, incremento);
+                        yield new Secuencia(true, nombre, inicio, (int) incremento);
                     }
                     case "INDEX", "UNIQUE" -> parseCreateIndex();
                     case "JOB" -> parseCreateJob();
@@ -414,21 +414,7 @@ public class Parser {
                 continue;
             }
 
-            String nombre = identificador();
-            boolean serial = avanzarSiPalabra("SERIAL");
-            String tipo = serial ? null : parseTipo();
-            String defecto = parseOpciones(nombre, noNulas, restricciones);
-
-            if (serial) {
-
-                if (defecto != null) {
-                    throw error("Una columna SERIAL no admite DEFAULT");
-                }
-
-                noNulas.add(nombre);
-            }
-
-            columnas.add(serial ? Column.serial(tableName, nombre) : new Column(nombre, tipo, defecto));
+            columnas.add(parseDefinicion(tableName, noNulas, restricciones));
 
         } while (avanzarSi("COMMA"));
 
@@ -439,6 +425,28 @@ public class Parser {
         }
 
         return new CreateTable(tableName, columnas, noNulas, restricciones);
+    }
+
+
+    // Una columna con su tipo y sus opciones
+    private Column parseDefinicion(String tableName, List<String> noNulas, List<Constraint> restricciones) {
+
+        String nombre = identificador();
+        String serial = avanzarSiPalabra("SERIAL") ? "INT" : avanzarSiPalabra("BIGSERIAL") ? "BIGINT" : null;
+        String tipo = serial == null ? parseTipo() : serial;
+        String defecto = parseOpciones(nombre, noNulas, restricciones);
+
+        if (serial == null) {
+            return new Column(nombre, tipo, defecto);
+        }
+
+        if (defecto != null) {
+            throw error("Una columna SERIAL no admite DEFAULT");
+        }
+
+        noNulas.add(nombre);
+
+        return Column.serial(tableName, nombre, tipo);
     }
 
 
@@ -516,7 +524,7 @@ public class Parser {
     }
 
 
-    private AlterTable parseAlterTable() {
+    private Statement parseAlterTable() {
 
         expectPalabra("ALTER");
         expect("TABLE");
@@ -540,15 +548,42 @@ public class Parser {
             return new AlterTable(tableName, new Constraint.NoNula(columna, activar));
         }
 
+        if (avanzarSiPalabra("DROP")) {
+
+            avanzarSiPalabra("COLUMN");
+
+            boolean siExiste = avanzarSiPalabra("IF");
+
+            if (siExiste) {
+                expectPalabra("EXISTS");
+            }
+
+            return new QuitarColumna(tableName, siExiste, identificador());
+        }
+
         expectPalabra("ADD");
 
         Constraint restriccion = parseRestriccion();
 
-        if (restriccion == null) {
-            throw error("Solo se puede añadir PRIMARY KEY o FOREIGN KEY");
+        if (restriccion != null) {
+            return new AlterTable(tableName, restriccion);
         }
 
-        return new AlterTable(tableName, restriccion);
+        avanzarSiPalabra("COLUMN");
+
+        boolean siNoExiste = esPalabra("IF") && tokens.get(posicion + 1).getTipo().equals("NOT");
+
+        if (siNoExiste) {
+            advance();
+            advance();
+            expectPalabra("EXISTS");
+        }
+
+        List<String> noNulas = new ArrayList<>();
+        List<Constraint> restricciones = new ArrayList<>();
+
+        return new AgregarColumna(
+                tableName, siNoExiste, parseDefinicion(tableName, noNulas, restricciones), noNulas, restricciones);
     }
 
 
@@ -566,15 +601,17 @@ public class Parser {
 
 
     // [WITH] número
-    private int parseInicio() {
+    private long parseInicio() {
 
         avanzarSiPalabra("WITH");
 
-        if (!(numero(expect("NUMBER").getValor()) instanceof Integer inicio)) {
-            throw error("El inicio de una secuencia debe ser un INT");
+        Object inicio = numero(expect("NUMBER").getValor());
+
+        if (!(inicio instanceof Integer) && !(inicio instanceof Long)) {
+            throw error("El inicio de una secuencia debe ser un BIGINT");
         }
 
-        return inicio;
+        return ((Number) inicio).longValue();
     }
 
 
@@ -1702,10 +1739,11 @@ public class Parser {
     }
 
 
-    // INT si cabe; si no, DECIMAL, o FLOAT si lleva exponente
+    // INT o BIGINT si cabe; si no, DECIMAL, o FLOAT si lleva exponente
     private Object numero(String numero) {
         try {
-            return Integer.valueOf(numero);
+            long entero = Long.parseLong(numero);
+            return entero == (int) entero ? (Object) (int) entero : (Object) entero;
         } catch (NumberFormatException e) {
             return Tipos.convertir(numero, numero.toUpperCase(Locale.ROOT).contains("E") ? "FLOAT" : "DECIMAL", null);
         }

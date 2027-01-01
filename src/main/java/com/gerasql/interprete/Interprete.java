@@ -31,6 +31,7 @@ import com.gerasql.storage.StorageEngine;
 import com.gerasql.storage.Tipos;
 
 import java.time.Duration;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -98,7 +99,9 @@ public class Interprete {
 
             if (valor instanceof Integer numero) {
                 suma += numero;
-            } else if (valor instanceof Number numero) {
+            } else if (valor instanceof Number otro) {
+                // La suma de BIGINT es DECIMAL, para que quepa
+                Number numero = otro instanceof Long n ? BigDecimal.valueOf(n) : otro;
                 sumaExacta = sumaExacta == null ? numero : (Number) Tipos.operar("+", sumaExacta, numero);
             }
 
@@ -444,9 +447,9 @@ public class Interprete {
     private Consulta secuenciasVisibles(User usuario) {
 
         Secuencias secuencias = new Secuencias(catalog, storage);
-        Map<String, Integer> incrementos = secuencias.incrementos();
+        Map<String, Long> incrementos = secuencias.incrementos();
         List<Row> filas = secuencias.todas().keySet().stream().filter(s -> usuario.esDueno(secuencias.duenoDe(s)))
-                .map(s -> new Row(List.of(s, incrementos.getOrDefault(s, 1)))).toList();
+                .map(s -> new Row(List.of(s, incrementos.getOrDefault(s, 1L).intValue()))).toList();
 
         return new Consulta(List.of(new Column("secuencia", "TEXT"), new Column("incremento", "INT")),
                 destino -> filas.stream().allMatch(destino), List.of());
@@ -995,9 +998,48 @@ public class Interprete {
     }
 
     // "columna = valor", también al revés: permite buscar en la tabla sin recorrerla entera
+    // shortcut: con un patrón que sale de una columna o variable no se usa el índice, calcularlo al ejecutar si hace falta
+    private static boolean esPatronFijo(Expression patron) {
+        return switch (patron) {
+            case Expression.Literal l -> true;
+            case Expression.Binaria b -> b.operador().equals("||") && esPatronFijo(b.izquierda()) && esPatronFijo(b.derecha());
+            case Expression.Llamada l -> l.nombre().equals("LIKE ESCAPE") && l.argumentos().stream().allMatch(Interprete::esPatronFijo);
+            default -> false;
+        };
+    }
+
+    // Lo que hay antes del primer % o _
+    private static String prefijo(String patron) {
+
+        StringBuilder prefijo = new StringBuilder();
+
+        for (int i = 0; i < patron.length() && patron.charAt(i) != '%' && patron.charAt(i) != '_'; i++) {
+            if (patron.charAt(i) == '\\' && i + 1 < patron.length()) {
+                i++;
+            }
+            prefijo.append(patron.charAt(i));
+        }
+
+        return prefijo.toString();
+    }
+
     private List<Planificador.Comparacion> comparaciones(Expression condicion, Ambito ambito, Contexto contexto) {
 
         List<Planificador.Comparacion> encontradas = new ArrayList<>();
+
+        if (condicion instanceof Expression.Binaria b && b.operador().equals("LIKE")
+                && b.izquierda() instanceof Expression.Nombre nombre && esPatronFijo(b.derecha())) {
+
+            Ambito.Referencia referencia = ambito.resolver(nombre);
+            String prefijo = compilar(b.derecha(), ambito, contexto).valor().get() instanceof String patron ? prefijo(patron) : "";
+
+            if (!prefijo.isEmpty() && ambito.fuentes.contains(referencia.fuente()) && referencia.columna().getTipo().equals("TEXT")) {
+                encontradas.add(new Planificador.Comparacion(
+                        referencia.fuente(), referencia.indice(), "LIKE", () -> new Tipos.Prefijo(prefijo), Set.of()));
+            }
+
+            return encontradas;
+        }
 
         if (!(condicion instanceof Expression.Binaria binaria)
                 || !Set.of("=", "<", "<=", ">", ">=").contains(binaria.operador())) {
@@ -1212,6 +1254,23 @@ public class Interprete {
         }
     }
 
+    // Pone el DEFAULT de una columna recién añadida, la última, en las filas que ya estaban
+    void rellenar(TableSchema schema, Column columna) {
+
+        Supplier<Object> valor = defecto(schema, columna).valor();
+        List<StorageEngine.Ubicacion> filas = storage.recorrer(schema);
+        List<List<Object>> nuevas = new ArrayList<>();
+
+        for (StorageEngine.Ubicacion fila : filas) {
+            comprobarTiempo();
+            List<Object> valores = new ArrayList<>(fila.fila().getValores());
+            valores.set(valores.size() - 1, asignable(columna, valor.get()));
+            nuevas.add(valores);
+        }
+
+        storage.actualizar(schema, filas, nuevas);
+    }
+
     // No depende de tablas ni de programas: se puede crear la tabla antes que ellos al importar
     private static boolean esConstante(Expression expresion) {
         return switch (expresion) {
@@ -1366,7 +1425,7 @@ public class Interprete {
 
                 List<Object> clave = StorageEngine.clave(foranea.columnas(), fila);
 
-                if (!clave.contains(null) && storage.buscar(padre, indice, clave).isEmpty()) {
+                if (!clave.contains(null) && buscarClave(padre, indice, clave).isEmpty()) {
                     throw new IllegalArgumentException(
                             "No existe " + clave + " en " + padre.getTableName() + " (clave foránea de "
                                     + schema.getTableName() + ")"
@@ -1399,7 +1458,7 @@ public class Interprete {
                         continue;
                     }
 
-                    List<StorageEngine.Ubicacion> huerfanas = storage.buscar(hija, indice, clave);
+                    List<StorageEngine.Ubicacion> huerfanas = buscarClave(hija, indice, clave);
 
                     if (huerfanas.isEmpty()) {
                         continue;
@@ -1421,6 +1480,31 @@ public class Interprete {
                 }
             }
         }
+    }
+
+    // Una clave foránea puede unir INT con BIGINT, que en el índice se escriben distinto
+    private List<StorageEngine.Ubicacion> buscarClave(TableSchema schema, Index indice, List<Object> clave) {
+
+        List<Object> buscada = new ArrayList<>();
+
+        for (int k = 0; k < clave.size(); k++) {
+
+            Object valor = clave.get(k);
+            String tipo = schema.getColumnas().get(indice.columnas().get(k)).getTipo();
+
+            if (valor instanceof Integer i && tipo.equals("BIGINT")) {
+                valor = i.longValue();
+            } else if (valor instanceof Long n && tipo.equals("INT")) {
+                if (n != n.intValue()) {
+                    return List.of();
+                }
+                valor = n.intValue();
+            }
+
+            buscada.add(valor);
+        }
+
+        return storage.buscar(schema, indice, buscada);
     }
 
     // Existe siempre: se crea junto con la clave foránea
@@ -1906,7 +1990,7 @@ public class Interprete {
 
                 yield new Compilada(
                         agregado.funcion().equals("COUNT") || numerica && argumento.tipo() == null
-                                ? "INT" : argumento.tipo(),
+                                ? "INT" : numerica && "BIGINT".equals(argumento.tipo()) ? "DECIMAL" : argumento.tipo(),
                         () -> acumulador.actual.resultado(agregado.funcion())
                 );
             }
@@ -2375,7 +2459,6 @@ public class Interprete {
     }
 
     // % es cualquier texto y _ un carácter; una barra inversa delante les quita ese significado. Distingue mayúsculas y acentos.
-    // shortcut: recorre toda la tabla, usar el índice con 'abc%' cuando haga falta
     static boolean coincide(String texto, String patron) {
 
         if (patron.length() > MAX_PATRON) {
@@ -2447,13 +2530,13 @@ public class Interprete {
 
         String tipo = Tipos.comun(izquierda.tipo(), derecha.tipo());
 
-        if (!tipo.equals("INT")) {
+        if (!Tipos.esEntero(tipo)) {
             return new Compilada(tipo, siNoHayNulos(izquierda, derecha,
                     (a, b) -> Tipos.operar(operador, (Number) a, (Number) b)));
         }
 
-        return new Compilada("INT", siNoHayNulos(izquierda, derecha,
-                (a, b) -> operar(operador, (Integer) a, (Integer) b)));
+        return new Compilada(tipo, siNoHayNulos(izquierda, derecha,
+                (a, b) -> operar(operador, ((Number) a).longValue(), ((Number) b).longValue(), tipo)));
     }
 
     private static LocalDate sumarDias(LocalDate fecha, long dias) {
@@ -2467,21 +2550,22 @@ public class Interprete {
         return resultado;
     }
 
-    private static Object operar(String operador, int a, int b) {
+    private static Object operar(String operador, long a, long b, String tipo) {
 
         if (operador.equals("/") && b == 0) {
             throw new IllegalArgumentException("División entre cero");
         }
 
         try {
-            return switch (operador) {
+            long resultado = switch (operador) {
                 case "+" -> Math.addExact(a, b);
                 case "-" -> Math.subtractExact(a, b);
                 case "*" -> Math.multiplyExact(a, b);
                 default -> Math.divideExact(a, b);
             };
+            return tipo.equals("INT") ? (Object) Math.toIntExact(resultado) : (Object) resultado;
         } catch (ArithmeticException e) {
-            throw new IllegalArgumentException("Resultado fuera de rango para INT: " + a + " " + operador + " " + b);
+            throw new IllegalArgumentException("Resultado fuera de rango para " + tipo + ": " + a + " " + operador + " " + b);
         }
     }
 
@@ -2492,8 +2576,8 @@ public class Interprete {
     }
 
     private static void comprobarTipo(Column columna, String tipo) {
-        boolean convertible = Tipos.esNumerico(columna.getTipo())
-                ? Tipos.esNumerico(tipo) && !columna.getTipo().equals("INT") : "TEXT".equals(tipo);
+        boolean convertible = Tipos.esEntero(columna.getTipo()) ? Tipos.esEntero(tipo)
+                : Tipos.esNumerico(columna.getTipo()) ? Tipos.esNumerico(tipo) : "TEXT".equals(tipo);
 
         if (tipo != null && !tipo.equals(columna.getTipo()) && !convertible) {
             throw new IllegalArgumentException(

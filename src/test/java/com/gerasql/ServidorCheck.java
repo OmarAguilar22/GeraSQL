@@ -1,5 +1,7 @@
 package com.gerasql;
 
+import com.gerasql.storage.Pager;
+
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -74,6 +76,8 @@ public class ServidorCheck {
         }
 
         byte[] despues = Files.readAllBytes(db);
+        Path archivoHuellas = Path.of(db + "-huellas");
+        byte[] huellas = Files.readAllBytes(archivoHuellas);
         int rechazadas = 0;
 
         // Volver a poner cualquier bloque anterior se detecta: el catálogo, los datos o el encabezado
@@ -84,12 +88,23 @@ public class ServidorCheck {
 
             if (!Arrays.equals(mezcla, despues)) {
                 Files.write(db, mezcla);
+                Files.delete(archivoHuellas);
                 falla("bloque anterior " + b, () -> abre("admin", ADMIN));
+
+                // Con las huellas guardadas no se lee todo al abrir: falla al leer esa página, y solo esa
+                Files.write(archivoHuellas, huellas);
+                comprobar(b == 0 ? ilegibles() == null : List.of(b - 1).equals(ilegibles()), "con huellas, bloque anterior " + b + ": " + ilegibles());
                 rechazadas++;
             }
         }
 
         comprobar(rechazadas >= 3, "solo se probaron " + rechazadas);
+
+        // Unas huellas que no son las del sello no sirven de nada: se comprueba todo
+        Files.write(db, despues);
+        huellas[5] ^= 1;
+        Files.write(archivoHuellas, huellas);
+        comprobar(List.of().equals(ilegibles()), "con huellas falsas se lee la base entera");
 
         Files.write(db, Arrays.copyOf(despues, despues.length - BLOQUE));
         falla("archivo recortado", () -> abre("admin", ADMIN));
@@ -112,6 +127,33 @@ public class ServidorCheck {
         falla("archivo restaurado", () -> abrirServidor().close());
         Files.write(db, despues);
         abrirServidor().close();
+    }
+
+    // Páginas que no se pueden leer; null si ni siquiera se abre
+    private static List<Integer> ilegibles() throws Exception {
+
+        List<Integer> malas = new ArrayList<>();
+
+        try (Pager pager = new Pager(db, null)) {
+
+            try {
+                if (!pager.desbloquear("ADMIN", ADMIN.toCharArray())) {
+                    return null;
+                }
+            } catch (IllegalStateException e) {
+                return null;
+            }
+
+            for (int p = 0; p < Files.size(db) / BLOQUE - 1; p++) {
+                try {
+                    pager.pagina(p);
+                } catch (IllegalStateException e) {
+                    malas.add(p);
+                }
+            }
+        }
+
+        return malas;
     }
 
     // Quien tuvo la clave maestra no puede leer lo que se escribe después de eliminarlo

@@ -452,6 +452,29 @@ public class StorageEngine {
     }
 
     // Crea el índice con las filas que ya existan, y comprueba que no tengan claves repetidas
+    // Reescribe las filas. Los índices que la usaban se pierden
+    public void quitarColumna(TableSchema schema, int k) {
+
+        List<Index> quedan = schema.getIndices().stream().filter(i -> !i.columnas().contains(k)).toList();
+        List<Ubicacion> filas = recorrer(schema);
+
+        schema.getIndices().forEach(this::eliminarIndice);
+        schema.getIndices().clear();
+        filas.forEach(fila -> borrar(schema, fila));
+        schema.quitarColumna(k);
+
+        for (Ubicacion fila : filas) {
+            List<Object> valores = new ArrayList<>(fila.fila().getValores());
+            valores.remove(k);
+            guardar(schema, valores, fila.pageId());
+        }
+
+        for (Index indice : quedan) {
+            schema.getIndices().add(crearIndice(schema, indice.nombre(), indice.unico(), indice.primario(),
+                    indice.columnas().stream().map(c -> TableSchema.sinColumna(c, k)).toList()));
+        }
+    }
+
     public Index crearIndice(TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas) {
 
         for (int columna : columnas) {

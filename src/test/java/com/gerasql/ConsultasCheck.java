@@ -32,6 +32,9 @@ public class ConsultasCheck {
             funciones();
             columnas();
             secuencias();
+            enterosLargos();
+            agregarColumnas();
+            quitarColumnas();
             eliminar();
 
             // Al reabrir, los programas guardados se vuelven a analizar
@@ -40,6 +43,8 @@ public class ConsultasCheck {
                     + " RETURN 'bajo'; END");
             executor.close();
             executor = SqlCheck.abrir(archivo);
+            filas("SELECT id, extra, nota FROM crece ORDER BY id LIMIT 2", "1\tNULL\tx", "2\tNULL\tx");
+            filas("SELECT MAX(n) FROM largos", "9223372036854775807");
             filas("SELECT nivel(10) AS a, nivel(6) AS b, nivel(1) AS c", "diez\totro\tbajo");
         } finally {
             executor.close();
@@ -287,12 +292,164 @@ public class ConsultasCheck {
         sql("CREATE SEQUENCE bloque");
         filas("SELECT NEXTVAL('bloque'), NEXTVAL('bloque')", "1\t2");
         sql("DROP SEQUENCE bloque");
-        sql("CREATE SEQUENCE bloque START WITH 2147483600 INCREMENT BY 50");
-        filas("SELECT NEXTVAL('bloque')", "2147483600");
+        sql("CREATE SEQUENCE bloque START WITH 9223372036854775800 INCREMENT BY 50");
+        filas("SELECT NEXTVAL('bloque')", "9223372036854775800");
         falla("SELECT NEXTVAL('bloque')");
         falla("CREATE SEQUENCE otra INCREMENT BY 0");
         falla("DROP TABLE SYS_INCREMENTOS");
         sql("DROP SEQUENCE bloque");
+    }
+
+    private static void enterosLargos() {
+
+        sql("CREATE TABLE largos (id BIGSERIAL PRIMARY KEY, n BIGINT, i INT)");
+        sql("INSERT INTO largos (n, i) VALUES (3000000000, 1), (-9223372036854775808, 2), (9223372036854775807, 3), (5, 4)");
+        filas("SELECT id, n FROM largos ORDER BY n", "2\t-9223372036854775808", "4\t5", "1\t3000000000", "3\t9223372036854775807");
+
+        // También con índice, y comparado con otros tipos
+        sql("CREATE INDEX por_n ON largos (n)");
+        filas("SELECT id FROM largos WHERE n = 3000000000", "1");
+        filas("SELECT id FROM largos WHERE n < 6 ORDER BY id", "2", "4");
+        filas("SELECT id FROM largos WHERE n = 5.0", "4");
+        filas("SELECT a.id FROM largos a JOIN largos b ON a.n = b.i + 1 WHERE b.i = 4", "4");
+        filas("SELECT 5 AS a UNION SELECT n FROM largos WHERE id = 4", "5");
+
+        filas("SELECT 1 + 1, 2147483648 + 1, CAST(2147483647 AS BIGINT) + 1, 3000000000 / 7",
+                "2\t2147483649\t2147483648\t428571428");
+        filas("SELECT ABS(-3000000000), MOD(3000000001, 2), MOD(7, 4)", "3000000000\t1\t3");
+        filas("SELECT SUM(n), AVG(n), COUNT(n) FROM largos WHERE id IN (1, 3)", "9223372039854775807\t4611686019927387903.5\t2");
+        filas("SELECT CAST('42' AS BIGINT), CAST(2.5 AS INT8), CAST(3000000000 AS TEXT)", "42\t3\t3000000000");
+
+        // Un BIGINT se puede guardar en INT si cabe, como en PostgreSQL
+        sql("UPDATE largos SET i = n WHERE id = 4");
+        filas("SELECT i FROM largos WHERE id = 4", "5");
+        falla("UPDATE largos SET i = n WHERE id = 1");
+        falla("INSERT INTO largos (i) VALUES (3000000000)");
+        falla("INSERT INTO largos (n) VALUES (9223372036854775808)");
+        falla("INSERT INTO largos (n) VALUES (1.5)");
+        falla("SELECT 9223372036854775807 + 1");
+        falla("SELECT CAST(9223372036854775808 AS BIGINT)");
+
+        // Un índice de BIGINT también sirve al buscar un INT
+        sql("CREATE TABLE lg (id BIGSERIAL PRIMARY KEY, t TEXT)");
+        sql("DO BEGIN FOR i IN 1..2000 DO INSERT INTO lg (t) VALUES ('relleno relleno relleno'); END FOR; END");
+        igual("true", String.valueOf(sql("EXPLAIN SELECT t FROM lg WHERE id = 5").contains("índice")));
+
+        // Una clave foránea puede unir los dos tipos
+        sql("CREATE TABLE pc (i INT PRIMARY KEY, n BIGINT UNIQUE)");
+        sql("CREATE TABLE hc (n BIGINT REFERENCES pc (i) ON DELETE CASCADE, i INT REFERENCES pc (n))");
+        sql("INSERT INTO pc VALUES (1, 10), (2, 3000000000)");
+        sql("INSERT INTO hc VALUES (1, 10), (2, 10)");
+        falla("INSERT INTO hc VALUES (4294967297, NULL)");
+        falla("INSERT INTO hc (i) VALUES (11)");
+        falla("UPDATE pc SET n = 11 WHERE i = 1");
+        sql("UPDATE pc SET n = 3000000001 WHERE i = 2");
+        sql("DELETE FROM pc WHERE i = 2");
+        filas("SELECT * FROM hc", "1\t10");
+        falla("CREATE TABLE hm (t TEXT REFERENCES pc (i))");
+        for (String tabla : List.of("hc", "pc", "lg")) {
+            sql("DROP TABLE " + tabla);
+        }
+
+        // BIGSERIAL pasa del mayor INT; SERIAL no
+        sql("ALTER SEQUENCE largos_id_seq RESTART WITH 3000000000");
+        filas("INSERT INTO largos (n) VALUES (0) RETURNING id", "3000000000");
+        sql("CREATE TABLE corta (id SERIAL, n INT)");
+        sql("ALTER SEQUENCE corta_id_seq RESTART WITH 2147483647");
+        filas("INSERT INTO corta (n) VALUES (1) RETURNING id", "2147483647");
+        falla("INSERT INTO corta (n) VALUES (1)");
+
+        String copia = sql("EXPORT DATABASE");
+        igual("true", String.valueOf(copia.contains("id BIGSERIAL") && copia.contains("LARGOS_ID_SEQ RESTART WITH 3000000001")));
+        sql("CREATE FUNCTION duplicar(x BIGINT) RETURNS BIGINT BEGIN DECLARE y BIGINT = x * 2; RETURN y; END");
+        filas("SELECT duplicar(3000000000), duplicar(1)", "6000000000\t2");
+    }
+
+    private static void agregarColumnas() {
+
+        sql("CREATE TABLE crece (id INT PRIMARY KEY, t TEXT)");
+        sql("INSERT INTO crece VALUES (1, 'a'), (2, '" + "largo".repeat(3000) + "')");
+        sql("ALTER TABLE crece ADD COLUMN extra BIGINT");
+        filas("SELECT id, extra FROM crece ORDER BY id", "1\tNULL", "2\tNULL");
+        sql("INSERT INTO crece VALUES (3, 'c', 30)");
+        sql("UPDATE crece SET extra = 10 WHERE id = 1");
+        filas("SELECT id, extra, LENGTH(t) FROM crece ORDER BY id", "1\t10\t1", "2\tNULL\t15000", "3\t30\t1");
+
+        sql("ALTER TABLE crece ADD nota VARCHAR(5) NOT NULL DEFAULT 'x'");
+        filas("SELECT id, nota FROM crece ORDER BY id", "1\tx", "2\tx", "3\tx");
+        sql("ALTER TABLE crece ADD COLUMN num SERIAL UNIQUE");
+        filas("SELECT COUNT(DISTINCT num), MIN(num), MAX(num) FROM crece", "3\t1\t3");
+        filas("INSERT INTO crece (id) VALUES (4) RETURNING nota, num", "x\t4");
+        sql("ALTER TABLE crece ADD COLUMN padre INT REFERENCES crece (id)");
+        falla("UPDATE crece SET padre = 99 WHERE id = 1");
+        contiene("ALTER TABLE crece ADD COLUMN IF NOT EXISTS nota TEXT", "Ya existe la columna nota en crece");
+
+        // Lo que falla no deja nada a medias
+        String antes = sql("SHOW COLUMNS") + sql("SHOW INDEXES") + sql("SHOW SEQUENCES") + sql("SELECT * FROM crece");
+        falla("ALTER TABLE crece ADD COLUMN nota TEXT");
+        falla("ALTER TABLE crece ADD COLUMN w INT NOT NULL");
+        falla("ALTER TABLE crece ADD COLUMN w INT DEFAULT 'a'");
+        falla("ALTER TABLE crece ADD COLUMN w INT UNIQUE DEFAULT 1");
+        falla("ALTER TABLE crece ADD COLUMN w SERIAL PRIMARY KEY");
+        falla("ALTER TABLE SYS_SECUENCIAS ADD COLUMN w INT");
+        igual(antes, sql("SHOW COLUMNS") + sql("SHOW INDEXES") + sql("SHOW SEQUENCES") + sql("SELECT * FROM crece"));
+
+        sql("BEGIN");
+        sql("ALTER TABLE crece ADD COLUMN w INT DEFAULT 1");
+        filas("SELECT SUM(w) FROM crece", "4");
+        sql("ROLLBACK");
+        igual(antes.lines().filter(l -> !l.isEmpty()).toList().toString(), (sql("SHOW COLUMNS") + sql("SHOW INDEXES")
+                + sql("SHOW SEQUENCES") + sql("SELECT * FROM crece")).lines().filter(l -> !l.isEmpty()).toList().toString());
+        sql("UPDATE crece SET extra = NULL");
+    }
+
+    private static void quitarColumnas() {
+
+        sql("CREATE TABLE qp (sobra TEXT, id INT PRIMARY KEY, cod INT UNIQUE)");
+        sql("CREATE TABLE qh (a BIGSERIAL, b TEXT, p INT REFERENCES qp (id), c INT NOT NULL, d TEXT UNIQUE, yo INT)");
+        sql("CREATE INDEX qh_bc ON qh (b, c)");
+        sql("CREATE INDEX qh_c ON qh (c)");
+        sql("INSERT INTO qp VALUES ('x', 1, 10), ('" + "largo".repeat(3000) + "', 2, 20)");
+        sql("INSERT INTO qh (b, p, c, d) VALUES ('" + "b".repeat(9000) + "', 1, 5, 'd1'), (NULL, 2, 6, '" + "d".repeat(9000) + "')");
+
+        // La clave foránea de qh debe seguir apuntando a id
+        sql("ALTER TABLE qp DROP COLUMN sobra");
+        filas("SELECT * FROM qp ORDER BY id", "1\t10", "2\t20");
+        falla("INSERT INTO qh (p, c) VALUES (99, 1)");
+        falla("INSERT INTO qp VALUES (1, 30)");
+        falla("ALTER TABLE qp DROP COLUMN id");
+
+        sql("ALTER TABLE qh DROP a");
+        igual("false", String.valueOf(sql("SHOW SEQUENCES").contains("QH_A_SEQ")));
+        filas("SELECT LENGTH(b), p, c, LENGTH(d), yo FROM qh ORDER BY c", "9000\t1\t5\t2\tNULL", "NULL\t2\t6\t9000\tNULL");
+        sql("ALTER TABLE qh DROP COLUMN b");
+        igual("false", String.valueOf(sql("SHOW INDEXES").contains("qh_bc")));
+        sql("CREATE TABLE qg (a TEXT, n INT, m INT)");
+        sql("INSERT INTO qg (a, n, m) VALUES ('x', 0, 0)");
+        sql("DO BEGIN FOR i IN 1..2000 DO INSERT INTO qg VALUES ('relleno relleno relleno', i, i * 2); END FOR; END");
+        sql("CREATE INDEX qg_m ON qg (m)");
+        sql("ALTER TABLE qg DROP COLUMN n");
+        contiene("EXPLAIN SELECT a FROM qg WHERE m = 3000", "qg: índice qg_m por m, unas 205 filas");
+        filas("SELECT a, m FROM qg WHERE m = 3000", "relleno relleno relleno\t3000");
+        sql("DROP TABLE qg");
+        filas("SELECT p FROM qh WHERE c = 5", "1");
+        falla("INSERT INTO qh (p) VALUES (1)");
+        falla("INSERT INTO qh (p, c, d) VALUES (1, 1, 'd1')");
+        sql("ALTER TABLE qh DROP COLUMN p");
+        sql("DELETE FROM qp");
+        contiene("ALTER TABLE qh DROP COLUMN IF EXISTS p", "No existe la columna p en qh");
+        falla("ALTER TABLE qh DROP COLUMN p");
+
+        sql("BEGIN");
+        sql("ALTER TABLE qh DROP COLUMN d");
+        sql("ROLLBACK");
+        filas("SELECT c, LENGTH(d) FROM qh ORDER BY c", "5\t2", "6\t9000");
+
+        sql("CREATE TABLE qu (a INT)");
+        falla("ALTER TABLE qu DROP COLUMN a");
+        falla("ALTER TABLE SYS_SECUENCIAS DROP COLUMN SIGUIENTE");
+        sql("DROP TABLE qh");
+        sql("DROP TABLE qp");
     }
 
     private static void eliminar() {
@@ -309,7 +466,7 @@ public class ConsultasCheck {
 
         // CASCADE cambia hija: hay que poder cambiarla
         igual("HIJA\t1\t1\tp\tPADRE\tid\tfalse|PADRE\t1\t1\tyo\tPADRE\tid\tfalse",
-                String.join("|", sql("SHOW FOREIGN KEYS").lines().skip(2).map(String::strip).toList()));
+                String.join("|", sql("SHOW FOREIGN KEYS").lines().skip(2).filter(l -> !l.startsWith("CRECE")).map(String::strip).toList()));
         sql("CREATE UNIQUE INDEX doble_i ON hija (p)");
         igual("true", String.valueOf(sql("SHOW INDEXES").lines().map(String::strip)
                 .anyMatch("HIJA\tdoble_i\ttrue\tfalse\t1\tp"::equalsIgnoreCase)));
