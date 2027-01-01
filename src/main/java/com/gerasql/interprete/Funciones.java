@@ -3,6 +3,7 @@ package com.gerasql.interprete;
 import com.gerasql.storage.Blob;
 import com.gerasql.storage.Tipos;
 
+import java.math.BigDecimal;
 import java.text.Collator;
 import java.text.Normalizer;
 import java.time.Instant;
@@ -13,12 +14,13 @@ import java.util.IllformedLocaleException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 // Funciones del sistema. Con un argumento NULL devuelven NULL
 public final class Funciones {
 
-    // Nombre -> tipos de sus argumentos (| separa los que valen) y, al final, el que devuelve
+    // Nombre -> tipos de sus argumentos (| separa los que valen, ? es que se puede omitir) y, al final, el que devuelve
     private static final Map<String, List<String>> FIRMAS = Map.ofEntries(
             Map.entry("NOW", List.of("TIMESTAMPTZ")),
             Map.entry("CURRENT_TIMESTAMP", List.of("TIMESTAMPTZ")),
@@ -35,9 +37,25 @@ public final class Funciones {
             Map.entry("LOWER", List.of("TEXT", "TEXT")),
             Map.entry("UNACCENT", List.of("TEXT", "TEXT")),
             Map.entry("LENGTH", List.of("TEXT|BLOB", "INT")),
+            // COALESCE y NULLIF las calcula Interprete, que no les exige un tipo
+            Map.entry("COALESCE", List.of("")),
+            Map.entry("NULLIF", List.of("")),
+            Map.entry("ABS", List.of("INT|DECIMAL|FLOAT", "")),
+            Map.entry("MOD", List.of("INT", "INT", "INT")),
+            Map.entry("TRIM", List.of("TEXT", "TEXT")),
+            Map.entry("LTRIM", List.of("TEXT", "TEXT")),
+            Map.entry("RTRIM", List.of("TEXT", "TEXT")),
+            Map.entry("SUBSTRING", List.of("TEXT", "INT", "INT?", "TEXT")),
+            Map.entry("LOCATE", List.of("TEXT", "TEXT", "INT?", "INT")),
             // Las escribe el analizador: con espacios nadie puede crear otra igual
             Map.entry("AT TIME ZONE", List.of("TIMESTAMP|TIMESTAMPTZ", "TEXT", "")),
-            Map.entry("ORDER COLLATE", List.of("TEXT", "TEXT", "BLOB"))
+            Map.entry("ORDER COLLATE", List.of("TEXT", "TEXT", "BLOB")),
+            Map.entry("LIKE ESCAPE", List.of("TEXT", "TEXT", "TEXT"))
+    );
+
+    // Las que pueden coincidir con una función que el usuario ya tuviera
+    static final Set<String> NUEVAS = Set.of(
+            "COALESCE", "NULLIF", "ABS", "MOD", "TRIM", "LTRIM", "RTRIM", "SUBSTRING", "LOCATE"
     );
 
     private Funciones() {
@@ -52,14 +70,21 @@ public final class Funciones {
 
         List<String> firma = FIRMAS.get(nombre.toUpperCase(Locale.ROOT));
 
-        if (tipos.size() != firma.size() - 1) {
-            throw new IllegalArgumentException(nombre + " necesita " + (firma.size() - 1) + " argumentos");
+        int maximo = firma.size() - 1;
+        int minimo = maximo - (int) firma.stream().filter(t -> t.endsWith("?")).count();
+
+        if (tipos.size() < minimo || tipos.size() > maximo) {
+            throw new IllegalArgumentException(nombre + " necesita " + (minimo == maximo ? "" : minimo + " o ") + maximo + " argumentos");
         }
 
         for (int k = 0; k < tipos.size(); k++) {
-            if (tipos.get(k) != null && !List.of(firma.get(k).split("\\|")).contains(tipos.get(k))) {
+            if (tipos.get(k) != null && !List.of(firma.get(k).split("[|?]")).contains(tipos.get(k))) {
                 throw new IllegalArgumentException(nombre + " necesita " + firma.get(k) + " y se encontró " + tipos.get(k));
             }
+        }
+
+        if (nombre.equalsIgnoreCase("ABS")) {
+            return tipos.get(0);
         }
 
         // Pasa de hora local a momento y al revés
@@ -88,6 +113,59 @@ public final class Funciones {
             case "UNACCENT" -> Normalizer.normalize((String) a.get(0), Normalizer.Form.NFD).replaceAll("\\p{Mn}+", "");
             case "LENGTH" -> a.get(0) instanceof Blob blob ? blob.longitud()
                     : ((String) a.get(0)).codePointCount(0, ((String) a.get(0)).length());
+            case "ABS" -> switch (a.get(0)) {
+                case Integer n when n == Integer.MIN_VALUE ->
+                        throw new IllegalArgumentException("Resultado fuera de rango para INT: ABS(" + n + ")");
+                case Integer n -> Math.abs(n);
+                case Double n -> Math.abs(n);
+                default -> ((BigDecimal) a.get(0)).abs();
+            };
+            case "MOD" -> {
+                if ((Integer) a.get(1) == 0) {
+                    throw new IllegalArgumentException("División entre cero");
+                }
+                yield (Integer) a.get(0) % (Integer) a.get(1);
+            }
+            case "TRIM" -> recortar((String) a.get(0), true, true);
+            case "LTRIM" -> recortar((String) a.get(0), true, false);
+            case "RTRIM" -> recortar((String) a.get(0), false, true);
+            // La primera letra es la 1
+            case "SUBSTRING" -> {
+                int[] letras = ((String) a.get(0)).codePoints().toArray();
+                long cuantas = a.size() < 3 ? Integer.MAX_VALUE : (Integer) a.get(2);
+                if (cuantas < 0) {
+                    throw new IllegalArgumentException("SUBSTRING no admite una longitud negativa");
+                }
+                int desde = Math.min(Math.max((Integer) a.get(1) - 1, 0), letras.length);
+                long hasta = Math.min((Integer) a.get(1) - 1L + cuantas, letras.length);
+                yield new String(letras, desde, (int) Math.max(hasta - desde, 0));
+            }
+            // Posición de un texto dentro de otro; 0 si no está
+            case "LOCATE" -> {
+                String texto = (String) a.get(1);
+                int letras = texto.codePointCount(0, texto.length());
+                int desde = a.size() < 3 ? 1 : Math.max((Integer) a.get(2), 1);
+                int lugar = desde > letras + 1 ? -1
+                        : texto.indexOf((String) a.get(0), texto.offsetByCodePoints(0, desde - 1));
+                yield lugar < 0 ? 0 : texto.codePointCount(0, lugar) + 1;
+            }
+            // LIKE usa \ para que % y _ sean letras: cambia el carácter pedido por ese
+            case "LIKE ESCAPE" -> {
+                String escape = (String) a.get(1);
+                if (escape.codePointCount(0, escape.length()) > 1) {
+                    throw new IllegalArgumentException("ESCAPE necesita un solo carácter");
+                }
+                StringBuilder patron = new StringBuilder();
+                int[] letras = ((String) a.get(0)).codePoints().toArray();
+                for (int i = 0; i < letras.length; i++) {
+                    boolean literal = !escape.isEmpty() && letras[i] == escape.codePointAt(0);
+                    if (literal && ++i == letras.length) {
+                        throw new IllegalArgumentException("El patrón de LIKE no puede acabar en el carácter de ESCAPE");
+                    }
+                    patron.append(literal || letras[i] == '\\' ? "\\" : "").appendCodePoint(letras[i]);
+                }
+                yield patron.toString();
+            }
             case "AT TIME ZONE" -> {
                 ZoneId otra = Tipos.zona((String) a.get(1));
                 yield a.get(0) instanceof Instant momento
@@ -99,6 +177,23 @@ public final class Funciones {
             );
             default -> throw new IllegalStateException(nombre);
         };
+    }
+
+    // Quita los espacios de los extremos
+    private static String recortar(String texto, boolean izquierda, boolean derecha) {
+
+        int inicio = 0;
+        int fin = texto.length();
+
+        while (izquierda && inicio < fin && texto.charAt(inicio) == ' ') {
+            inicio++;
+        }
+
+        while (derecha && fin > inicio && texto.charAt(fin - 1) == ' ') {
+            fin--;
+        }
+
+        return texto.substring(inicio, fin);
     }
 
     // Reglas de ordenación de un idioma: en español, la ñ va después de la n y los acentos no cuentan

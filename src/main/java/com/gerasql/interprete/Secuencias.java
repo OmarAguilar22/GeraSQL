@@ -18,6 +18,12 @@ public class Secuencias {
 
     private static final List<Column> COLUMNAS = List.of(new Column("NOMBRE", "TEXT"), new Column("SIGUIENTE", "INT"));
 
+    // Solo las que no avanzan de uno en uno. Es otra tabla para no cambiar la de las bases ya creadas
+    static final String INCREMENTOS = "SYS_INCREMENTOS";
+
+    private static final List<Column> COLUMNAS_INCREMENTOS =
+            List.of(new Column("NOMBRE", "TEXT"), new Column("INCREMENTO", "INT"));
+
     private final Catalog catalog;
     private final StorageEngine storage;
 
@@ -38,27 +44,37 @@ public class Secuencias {
     // Nombre -> próximo valor
     public Map<String, Integer> todas() {
 
-        Map<String, Integer> secuencias = new TreeMap<>();
-
-        filas().forEach(u -> secuencias.put(
-                (String) u.fila().getValores().get(0), (Integer) u.fila().getValores().get(1)));
-
-        return secuencias;
+        return leer(TABLA);
     }
 
-    private List<StorageEngine.Ubicacion> filas() {
-        return catalog.existeTabla(TABLA) ? storage.recorrer(catalog.buscarTabla(TABLA)) : List.of();
+    // Nombre -> cuánto avanza, si no es uno
+    public Map<String, Integer> incrementos() {
+        return leer(INCREMENTOS);
+    }
+
+    private Map<String, Integer> leer(String tabla) {
+
+        Map<String, Integer> valores = new TreeMap<>();
+
+        filas(tabla).forEach(u -> valores.put(
+                (String) u.fila().getValores().get(0), (Integer) u.fila().getValores().get(1)));
+
+        return valores;
+    }
+
+    private List<StorageEngine.Ubicacion> filas(String tabla) {
+        return catalog.existeTabla(tabla) ? storage.recorrer(catalog.buscarTabla(tabla)) : List.of();
     }
 
     private StorageEngine.Ubicacion buscar(String nombre) {
-        return filas().stream()
+        return filas(TABLA).stream()
                 .filter(u -> nombre.equalsIgnoreCase((String) u.fila().getValores().get(0)))
                 .findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("No existe la secuencia " + nombre));
     }
 
     // dueno es null si es de los administradores
-    public void crear(String nombre, int inicio, String dueno) {
+    public void crear(String nombre, int inicio, int incremento, String dueno) {
 
         String secuencia = nombre.toUpperCase(Locale.ROOT);
 
@@ -72,6 +88,15 @@ public class Secuencias {
 
         storage.insertar(catalog.buscarTabla(TABLA), List.of(secuencia, inicio));
         catalog.cambiarDueno(clave(secuencia), dueno);
+
+        if (incremento != 1) {
+
+            if (!catalog.existeTabla(INCREMENTOS)) {
+                catalog.crearTabla(new TableSchema(INCREMENTOS, COLUMNAS_INCREMENTOS, null));
+            }
+
+            storage.insertar(catalog.buscarTabla(INCREMENTOS), List.of(secuencia, incremento));
+        }
     }
 
     public int siguiente(String nombre) {
@@ -82,7 +107,8 @@ public class Secuencias {
             throw new IllegalArgumentException("La secuencia " + nombre + " se agotó");
         }
 
-        reiniciar(nombre, valor + 1);
+        long proximo = (long) valor + incrementos().getOrDefault(nombre.toUpperCase(Locale.ROOT), 1);
+        reiniciar(nombre, (int) Math.min(proximo, Integer.MAX_VALUE));
 
         return valor;
     }
@@ -95,6 +121,7 @@ public class Secuencias {
 
     public void eliminar(String nombre) {
 
+        StorageEngine.Ubicacion fila = buscar(nombre);
         String texto = "'" + nombre.toUpperCase(Locale.ROOT) + "'";
 
         for (TableSchema tabla : catalog.getSchemas().values()) {
@@ -106,7 +133,14 @@ public class Secuencias {
             }
         }
 
-        storage.eliminar(catalog.buscarTabla(TABLA), List.of(buscar(nombre)));
+        storage.eliminar(catalog.buscarTabla(TABLA), List.of(fila));
         catalog.cambiarDueno(clave(nombre), null);
+
+        List<StorageEngine.Ubicacion> incremento = filas(INCREMENTOS).stream()
+                .filter(u -> nombre.equalsIgnoreCase((String) u.fila().getValores().get(0))).toList();
+
+        if (!incremento.isEmpty()) {
+            storage.eliminar(catalog.buscarTabla(INCREMENTOS), incremento);
+        }
     }
 }
