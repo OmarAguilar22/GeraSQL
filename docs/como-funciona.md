@@ -193,9 +193,16 @@ Página 7:   versión 40        versión 41        versión 42
 
 Ana ve siempre la versión que había al empezar, aunque otros guarden cambios. Por eso leer nunca espera a escribir. Esta técnica se llama **MVCC** y también la usan PostgreSQL y MariaDB, aunque ellas guardan versiones de cada fila y GeraSQL de cada página.
 
-Escribir sí va por turnos: una transacción cada vez. Es más sencillo y suficiente para proyectos pequeños, pero es el límite principal frente a una base de datos grande.
+Para escribir, cada transacción trabaja sobre **su propia copia** de las páginas que cambia, y nadie más la ve hasta el `COMMIT`. Además bloquea las filas que toca:
 
-**Código:** `Pager.Instantanea` en `storage/Pager.java`, y `Executor.java`.
+1. Ana cambia la fila 1 y Luis la 2. Son filas distintas: ninguno espera, aunque estén en la misma página.
+2. Ana confirma. La copia de Luis se quedó vieja, así que GeraSQL la descarta y vuelve a hacer los cambios de Luis sobre la página nueva.
+3. Si Luis quiere la fila 1 antes de que Ana confirme, espera.
+4. Si Ana espera a Luis y Luis a Ana, ninguno terminaría nunca. Es un **abrazo mortal** (*deadlock*). GeraSQL lo nota porque las esperas forman un círculo, y revierte una de las dos.
+
+Las instrucciones que escriben se ejecutan de una en una, pero una transacción abierta no estorba entre una instrucción y la siguiente. Una base de datos grande ejecuta varias a la vez, y ese es ahora el límite principal.
+
+**Código:** `Pager.Instantanea` y `Pager.Escritura` en `storage/Pager.java`, `storage/Transaccion.java` y `Executor.java`.
 
 ## 8. Cifrado
 
@@ -341,7 +348,7 @@ Cuenta otra vez las filas: no falta ninguna.
 
 Las pruebas de `src/test` también enseñan: muestran qué debe pasar en cada caso, y qué debe fallar.
 
-**Ideas para tu primer cambio**, de menos a más difícil: una función `REPLACE`, una función `ROUND`, `EXCEPT` y `ALTER TABLE ... RENAME COLUMN`.
+**Ideas para tu primer cambio**, de menos a más difícil: una función `REPLACE`, una función `ROUND`, `EXCEPT` y `ALTER TABLE ... RENAME TO`.
 
 ## 13. Glosario
 

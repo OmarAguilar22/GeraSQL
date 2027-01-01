@@ -35,6 +35,8 @@ public class ConsultasCheck {
             enterosLargos();
             agregarColumnas();
             quitarColumnas();
+            cambiarColumnas();
+            indicesJson();
             eliminar();
 
             // Al reabrir, los programas guardados se vuelven a analizar
@@ -45,6 +47,9 @@ public class ConsultasCheck {
             executor = SqlCheck.abrir(archivo);
             filas("SELECT id, extra, nota FROM crece ORDER BY id LIMIT 2", "1\tNULL\tx", "2\tNULL\tx");
             filas("SELECT MAX(n) FROM largos", "9223372036854775807");
+            filas("SELECT COUNT(*) FROM docs WHERE d ->> 'correo' = 'c7'", "1");
+            contiene("EXPLAIN SELECT id FROM docs WHERE d ->> 'correo' = 'c7'",
+                    "docs: índice docs_correo por d ->> 'correo', unas 1 filas");
             filas("SELECT nivel(10) AS a, nivel(6) AS b, nivel(1) AS c", "diez\totro\tbajo");
         } finally {
             executor.close();
@@ -401,6 +406,115 @@ public class ConsultasCheck {
         igual(antes.lines().filter(l -> !l.isEmpty()).toList().toString(), (sql("SHOW COLUMNS") + sql("SHOW INDEXES")
                 + sql("SHOW SEQUENCES") + sql("SELECT * FROM crece")).lines().filter(l -> !l.isEmpty()).toList().toString());
         sql("UPDATE crece SET extra = NULL");
+    }
+
+    private static void cambiarColumnas() {
+
+        // De INT a BIGINT con su clave, su secuencia y las claves foráneas que apuntan a ella
+        sql("CREATE TABLE cp (id SERIAL PRIMARY KEY, n INT UNIQUE, t TEXT DEFAULT 'x', d DECIMAL(10,2))");
+        sql("CREATE TABLE ch (p INT REFERENCES cp (id))");
+        sql("INSERT INTO cp (n, d) VALUES (10, 1.25), (20, 2.5), (NULL, NULL)");
+        sql("INSERT INTO ch VALUES (1), (2)");
+        sql("ALTER TABLE cp ALTER COLUMN id TYPE BIGINT");
+        sql("ALTER TABLE cp ALTER n SET DATA TYPE BIGINT");
+        sql("ALTER SEQUENCE cp_id_seq RESTART WITH 3000000000");
+        filas("INSERT INTO cp (n) VALUES (4000000000) RETURNING id, n", "3000000000\t4000000000");
+        falla("INSERT INTO cp (n) VALUES (10)");
+        falla("INSERT INTO ch VALUES (7)");
+        falla("DELETE FROM cp WHERE id = 1");
+        igual("true", String.valueOf(sql("EXPORT DATABASE").contains("id BIGSERIAL NOT NULL, n BIGINT")));
+
+        sql("ALTER TABLE cp ALTER COLUMN n TYPE TEXT");
+        filas("SELECT n FROM cp WHERE n = '20'", "20");
+        sql("ALTER TABLE cp ALTER COLUMN n TYPE BIGINT");
+        sql("ALTER TABLE cp ALTER COLUMN d TYPE DECIMAL(10,1)");
+        filas("SELECT n, d FROM cp ORDER BY id", "10\t1.3", "20\t2.5", "NULL\tNULL", "4000000000\tNULL");
+
+        // Lo que no se puede convertir no deja nada a medias
+        String antes = sql("SHOW COLUMNS") + sql("SHOW INDEXES") + sql("SHOW SEQUENCES") + sql("SELECT * FROM cp");
+        falla("ALTER TABLE cp ALTER COLUMN n TYPE INT");
+        falla("ALTER TABLE cp ALTER COLUMN id TYPE TEXT");
+        falla("ALTER TABLE cp ALTER COLUMN t TYPE INT");
+        falla("ALTER TABLE cp ALTER COLUMN n TYPE JSON");
+        falla("ALTER TABLE cp ALTER COLUMN d TYPE DECIMAL(1,1)");
+        falla("ALTER TABLE cp ALTER COLUMN n SET DEFAULT 'a'");
+        falla("ALTER TABLE cp RENAME n TO D");
+        falla("ALTER TABLE cp RENAME nada TO m");
+        falla("ALTER TABLE SYS_SECUENCIAS RENAME NOMBRE TO m");
+        igual(antes, sql("SHOW COLUMNS") + sql("SHOW INDEXES") + sql("SHOW SEQUENCES") + sql("SELECT * FROM cp"));
+        sql("INSERT INTO cp (t) VALUES ('largo')");
+        falla("ALTER TABLE cp ALTER COLUMN t TYPE VARCHAR(3)");
+        sql("ALTER TABLE cp ALTER COLUMN t TYPE VARCHAR(5)");
+        falla("INSERT INTO cp (t) VALUES ('largos')");
+
+        sql("ALTER TABLE cp RENAME COLUMN id TO clave");
+        sql("ALTER TABLE cp RENAME clave TO CLAVE");
+        igual("true", String.valueOf(sql("SHOW SEQUENCES").contains("CP_CLAVE_SEQ") && !sql("SHOW SEQUENCES").contains("CP_ID_SEQ")));
+        filas("INSERT INTO cp (t) VALUES ('y') RETURNING clave", "3000000002");
+        falla("SELECT id FROM cp");
+        falla("DELETE FROM cp WHERE clave = 1");
+
+        sql("ALTER TABLE cp ALTER COLUMN t SET DEFAULT 'z'");
+        sql("ALTER TABLE cp ALTER COLUMN n SET DEFAULT 5");
+        filas("INSERT INTO cp (d) VALUES (1) RETURNING n, t", "5\tz");
+        sql("ALTER TABLE cp ALTER COLUMN t DROP DEFAULT");
+        sql("ALTER TABLE cp ALTER COLUMN n DROP DEFAULT");
+        filas("INSERT INTO cp (d) VALUES (1) RETURNING n, t", "NULL\tNULL");
+        sql("ALTER TABLE cp ALTER COLUMN clave DROP DEFAULT");
+        igual("false", String.valueOf(sql("SHOW SEQUENCES").contains("CP_CLAVE_SEQ")));
+        falla("INSERT INTO cp (d) VALUES (1)");
+
+        sql("BEGIN");
+        sql("ALTER TABLE cp RENAME t TO otra");
+        sql("ALTER TABLE cp ALTER COLUMN d TYPE TEXT");
+        sql("ROLLBACK");
+        filas("SELECT t, d + 1 FROM cp WHERE clave = 1", "x\t2.3");
+        sql("DROP TABLE ch");
+        sql("DROP TABLE cp");
+    }
+
+    private static void indicesJson() {
+
+        sql("CREATE TABLE docs (sobra INT, id INT PRIMARY KEY, d JSON, c JSON)");
+        sql("DO BEGIN FOR i IN 1..1500 DO INSERT INTO docs VALUES (0, i, CAST('{\"correo\":\"c' || i || '\",\"edad\":' || MOD(i, 90)"
+                + " || ',\"dir\":{\"cp\":[\"a\",\"z' || MOD(i, 7) || '\"]}}' AS JSON), NULL); END FOR; END");
+        sql("INSERT INTO docs VALUES (0, 2000, '{}', NULL), (0, 2001, NULL, NULL), (0, 2002, '{\"correo\":null}', NULL), (0, 2003, '[1]', NULL)");
+        sql("UPDATE docs SET c = d");
+
+        sql("CREATE UNIQUE INDEX docs_correo ON docs (d ->> 'correo')");
+        sql("CREATE INDEX docs_edad ON docs ((CAST(d ->> 'edad' AS INT)))");
+        sql("CREATE INDEX docs_cp ON docs ((d -> 'dir' -> 'cp' ->> -1))");
+        sql("ALTER TABLE docs DROP COLUMN sobra");
+        contiene("EXPLAIN SELECT id FROM docs WHERE 'c7' = d ->> 'correo'",
+                "docs: índice docs_correo por d ->> 'correo', unas 1 filas");
+        igual("true", String.valueOf(sql("EXPLAIN SELECT id FROM docs WHERE CAST(d ->> 'edad' AS INT) = 5").contains("docs_edad")));
+        igual("true", String.valueOf(sql("EXPLAIN SELECT id FROM docs WHERE d -> 'dir' -> 'cp' ->> -1 = 'z3'").contains("docs_cp")));
+        igual("false", String.valueOf(sql("EXPLAIN SELECT id FROM docs WHERE d ->> 'otro' = 'a'").contains("índice")));
+
+        // Debe encontrar lo mismo que en la columna sin índice
+        for (String donde : List.of("d ->> 'correo' = 'c1499'", "d ->> 'correo' LIKE 'c12%'", "d ->> 'correo' > 'c98'",
+                "CAST(d ->> 'edad' AS INT) = 5", "CAST(d ->> 'edad' AS INT) > 85 AND CAST(d ->> 'edad' AS INT) <= 87",
+                "d -> 'dir' -> 'cp' ->> -1 = 'z3' AND CAST(d ->> 'edad' AS INT) = 10", "d ->> 'correo' = 'nadie'")) {
+            filas("SELECT id FROM docs WHERE " + donde + " ORDER BY id",
+                    sql("SELECT id FROM docs WHERE " + donde.replace("d ->", "c ->") + " ORDER BY id")
+                            .lines().skip(2).map(String::strip).toArray(String[]::new));
+        }
+
+        falla("INSERT INTO docs VALUES (3000, '{\"correo\":\"c5\"}', NULL)");
+        falla("INSERT INTO docs VALUES (3000, '{\"edad\":\"mucha\"}', NULL)");
+        sql("UPDATE docs SET d = '{\"correo\":\"nuevo\"}' WHERE id = 5");
+        sql("INSERT INTO docs VALUES (3000, '{\"correo\":\"c5\"}', NULL)");
+        filas("SELECT id FROM docs WHERE d ->> 'correo' IN ('nuevo')", "5");
+        filas("SELECT id FROM docs WHERE d ->> 'correo' = 'c5'", "3000");
+        sql("DELETE FROM docs WHERE id = 3000");
+        filas("SELECT COUNT(*) FROM docs WHERE d ->> 'correo' = 'c5'", "0");
+
+        igual("true", String.valueOf(sql("SHOW INDEXES").contains("d -> 'dir' -> 'cp' ->> -1")));
+        igual("true", String.valueOf(sql("EXPORT DATABASE").contains("CREATE INDEX docs_edad ON DOCS (CAST(d ->> 'edad' AS INT));")));
+        falla("CREATE INDEX no ON docs (id ->> 'a')");
+        falla("CREATE INDEX no ON docs (id + 1)");
+        falla("CREATE INDEX no ON docs (CAST(d ->> 'edad' AS TIMESTAMPTZ))");
+        falla("ALTER TABLE docs ALTER COLUMN d TYPE TEXT");
     }
 
     private static void quitarColumnas() {

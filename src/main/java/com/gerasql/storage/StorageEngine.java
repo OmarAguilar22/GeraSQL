@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 public class StorageEngine {
 
@@ -40,33 +42,114 @@ public class StorageEngine {
     private final ArbolB arbol;
 
     // Primera página de la tabla -> páginas con hueco y cuánto. Solo son pistas: al insertar se comprueba. Solo en memoria
-    private final Map<Integer, Map<Integer, Integer>> espacioLibre = new HashMap<>();
+    // Lo comparten todas las transacciones
+    private final Map<Integer, Map<Integer, Integer>> espacioLibre;
 
-    // Páginas que esta transacción añadió: si se deshace, dejan de ser de su tabla
-    private final Set<Integer> paginasNuevas = new HashSet<>();
+    // Páginas que esta transacción añadió -> primera de su tabla. Hasta que confirme no se anota su espacio libre:
+    // para las demás transacciones esas páginas no existen
+    private Map<Integer, Integer> paginasNuevas = new HashMap<>();
+    private Map<Integer, Integer> nuevasAntes;
+
+    private Transaccion transaccion = new Transaccion(new Transaccion.Bloqueos(), true);
 
     private final Registro registro;
 
     public StorageEngine(Catalog catalog, Paginas paginas, Registro registro) {
+        this(catalog, paginas, registro, new HashMap<>());
+    }
+
+    public StorageEngine(Catalog catalog, Paginas paginas, Registro registro, Map<Integer, Map<Integer, Integer>> espacioLibre) {
+        this.espacioLibre = espacioLibre;
         this.catalog = catalog;
         this.registro = registro;
         this.paginas = paginas;
         arbol = new ArbolB(paginas, catalog::tomarPagina, catalog::liberarPagina);
     }
 
-    // Al terminar una transacción
-    public void terminada() {
+    public void setTransaccion(Transaccion transaccion) {
+        this.transaccion = transaccion;
+    }
+
+    // Al confirmar. Lo que añadió ya lo ven las demás
+    public void confirmada() {
+        paginasNuevas.forEach((pageId, primera) -> {
+            Map<Integer, Integer> libres = espacioLibre.get(primera);
+            int libre = paginas.pagina(pageId).espacioLibre();
+            if (libres != null && libre >= HUECO_UTIL) {
+                libres.put(pageId, libre);
+            }
+        });
         paginasNuevas.clear();
     }
 
-    // Tras deshacer cambios. Las páginas nuevas se siguen recordando: puede que la transacción continúe
-    public void descartarMemoria() {
-        espacioLibre.values().forEach(libres -> libres.keySet().removeAll(paginasNuevas));
+    // Al deshacer todos sus cambios
+    public void revertida() {
+        paginasNuevas.clear();
+    }
+
+    public void marcar() {
+        nuevasAntes = new HashMap<>(paginasNuevas);
+    }
+
+    public void volverAMarca() {
+        paginasNuevas = nuevasAntes;
+    }
+
+    // Vuelve a hacer los cambios de la transacción, que ya no están en sus páginas
+    public void reaplicar() {
+
+        Map<String, List<Transaccion.Cambio>> porTabla = new LinkedHashMap<>();
+        transaccion.sacarCambios().forEach(c -> porTabla.computeIfAbsent(c.tabla(), t -> new ArrayList<>()).add(c));
+
+        porTabla.forEach((tabla, cambios) -> {
+
+            TableSchema schema = catalog.buscarTabla(tabla);
+            List<Transaccion.Cambio> modificadas = cambios.stream()
+                    .filter(c -> c.confirmada() != null && c.valores() != null).toList();
+
+            // En este orden ninguna clave única choca con otra que ya no estará
+            eliminar(schema, cambios.stream().filter(c -> c.valores() == null).map(Transaccion.Cambio::confirmada).toList());
+            actualizar(schema, modificadas.stream().map(Transaccion.Cambio::confirmada).toList(),
+                    modificadas.stream().map(Transaccion.Cambio::valores).toList());
+            cambios.stream().filter(c -> c.confirmada() == null).forEach(c -> insertar(schema, c.valores()));
+        });
+    }
+
+    // Para SELECT ... FOR UPDATE
+    public void bloquear(List<Ubicacion> filas) {
+        filas.forEach(transaccion::bloquearFila);
+    }
+
+    // La fila con esta clave no se debe borrar mientras dure la transacción: otra que inserta apunta a ella
+    public void bloquearReferencia(Index indice, List<Object> clave) {
+        transaccion.bloquear(claveUnica(indice, clave), true);
+    }
+
+    private record ClaveUnica(int raiz, ByteBuffer clave) {
+    }
+
+    private static ClaveUnica claveUnica(Index indice, List<Object> clave) {
+        return new ClaveUnica(indice.raiz(), ByteBuffer.wrap(codificar(indice, clave, null)));
+    }
+
+    // Otra transacción no puede poner ni quitar la misma clave hasta que esta termine
+    private void bloquearClave(Index indice, List<Object> valores) {
+
+        if (!indice.unico()) {
+            return;
+        }
+
+        List<Object> clave = indice.clave(valores);
+
+        if (!clave.contains(null)) {
+            transaccion.bloquear(claveUnica(indice, clave), false);
+        }
     }
 
     public void eliminarTabla(TableSchema schema) {
 
         espacioLibre.remove(schema.getFirstPageId());
+        paginasNuevas.values().removeIf(primera -> primera == schema.getFirstPageId());
         schema.getIndices().forEach(this::eliminarIndice);
 
         if (schema.getColumnas().stream().anyMatch(c -> Tipos.esVariable(c.getTipo()))) {
@@ -138,11 +221,15 @@ public class StorageEngine {
         validar(schema, valores);
         validarNulos(schema, valores);
 
-        schema.getIndices().forEach(indice -> comprobarUnico(schema, indice, valores));
+        for (Index indice : schema.getIndices()) {
+            bloquearClave(indice, valores);
+            comprobarUnico(schema, indice, valores);
+        }
 
         Ubicacion ubicacion = guardar(schema, valores, -1);
 
         schema.getIndices().forEach(indice -> indexar(indice, ubicacion));
+        transaccion.anotar(schema.getTableName(), null, ubicacion);
     }
 
     // nuevas tiene los valores de cada ubicación, en el mismo orden
@@ -155,8 +242,13 @@ public class StorageEngine {
 
         // Quitar primero todas las claves que cambian: "SET id = id + 1" no debe chocar consigo mismo
         for (int i = 0; i < ubicaciones.size(); i++) {
+
+            transaccion.bloquearFila(ubicaciones.get(i));
+
             for (Index indice : schema.getIndices()) {
                 if (cambia(indice, ubicaciones.get(i), nuevas.get(i))) {
+                    bloquearClave(indice, ubicaciones.get(i).fila().getValores());
+                    bloquearClave(indice, nuevas.get(i));
                     desindexar(indice, ubicaciones.get(i));
                 }
             }
@@ -186,21 +278,28 @@ public class StorageEngine {
                     indexar(indice, nueva);
                 }
             }
+
+            transaccion.anotar(schema.getTableName(), vieja, nueva);
         }
     }
 
     private static boolean cambia(Index indice, Ubicacion vieja, List<Object> valores) {
-        return !clave(indice.columnas(), vieja.fila().getValores()).equals(clave(indice.columnas(), valores));
+        return !indice.clave(vieja.fila().getValores()).equals(indice.clave(valores));
     }
 
     public void eliminar(TableSchema schema, List<Ubicacion> ubicaciones) {
         for (Ubicacion ubicacion : ubicaciones) {
+            transaccion.bloquearFila(ubicacion);
+            schema.getIndices().forEach(indice -> bloquearClave(indice, ubicacion.fila().getValores()));
             schema.getIndices().forEach(indice -> desindexar(indice, ubicacion));
             borrar(schema, ubicacion);
+            transaccion.anotar(schema.getTableName(), ubicacion, null);
         }
     }
 
     private void borrar(TableSchema schema, Ubicacion ubicacion) {
+
+        paginas.aliviar();
 
         Page pagina = paginas.modificable(ubicacion.pageId());
 
@@ -277,6 +376,8 @@ public class StorageEngine {
     // y si no cabe en ninguna enlaza una nueva
     private Ubicacion guardar(TableSchema schema, List<Object> valores, int preferida) {
 
+        paginas.aliviar();
+
         byte[] fila = RowSerializer.serializar(valores, this::guardarFuera);
         Set<Integer> candidatas = new LinkedHashSet<>();
 
@@ -313,12 +414,16 @@ public class StorageEngine {
 
         int pageId = catalog.agregarPagina(schema);
 
-        paginasNuevas.add(pageId);
+        paginasNuevas.put(pageId, schema.getFirstPageId());
 
         return new Ubicacion(pageId, paginas.modificable(pageId).insertar(fila), new Row(valores));
     }
 
     private void anotarEspacio(TableSchema schema, int pageId, Page pagina) {
+        if (paginasNuevas.containsKey(pageId)) {
+            return;
+        }
+
         if (pagina.espacioLibre() >= HUECO_UTIL) {
             espacioLibre(schema).put(pageId, pagina.espacioLibre());
         } else {
@@ -340,7 +445,7 @@ public class StorageEngine {
 
                 int libre = paginas.pagina(id).espacioLibre();
 
-                if (libre >= HUECO_UTIL) {
+                if (libre >= HUECO_UTIL && !paginasNuevas.containsKey(id)) {
                     libres.put(id, libre);
                 }
             }
@@ -451,39 +556,59 @@ public class StorageEngine {
         };
     }
 
-    // Crea el índice con las filas que ya existan, y comprueba que no tengan claves repetidas
     // Reescribe las filas. Los índices que la usaban se pierden
     public void quitarColumna(TableSchema schema, int k) {
 
-        List<Index> quedan = schema.getIndices().stream().filter(i -> !i.columnas().contains(k)).toList();
+        List<Index> quedan = schema.getIndices().stream().filter(i -> !i.columnas().contains(k))
+                .map(i -> new Index(i.nombre(), i.unico(), i.primario(),
+                        i.columnas().stream().map(c -> TableSchema.sinColumna(c, k)).toList(), -1, i.ruta())).toList();
+
+        reescribir(schema, quedan, () -> schema.quitarColumna(k), valores -> valores.remove(k));
+    }
+
+    // convertir da el valor nuevo de cada fila a partir del viejo
+    public void cambiarTipo(TableSchema schema, int k, Column nueva, UnaryOperator<Object> convertir) {
+        reescribir(schema, List.copyOf(schema.getIndices()), () -> schema.cambiarColumna(k, nueva),
+                valores -> valores.set(k, convertir.apply(valores.get(k))));
+    }
+
+    // cambio modifica las columnas, y cambiarFila los valores de cada fila
+    private void reescribir(TableSchema schema, List<Index> indices, Runnable cambio, Consumer<List<Object>> cambiarFila) {
+
         List<Ubicacion> filas = recorrer(schema);
 
         schema.getIndices().forEach(this::eliminarIndice);
         schema.getIndices().clear();
         filas.forEach(fila -> borrar(schema, fila));
-        schema.quitarColumna(k);
+        cambio.run();
 
         for (Ubicacion fila : filas) {
             List<Object> valores = new ArrayList<>(fila.fila().getValores());
-            valores.remove(k);
+            cambiarFila.accept(valores);
+            validar(schema, valores);
+            validarNulos(schema, valores);
             guardar(schema, valores, fila.pageId());
         }
 
-        for (Index indice : quedan) {
-            schema.getIndices().add(crearIndice(schema, indice.nombre(), indice.unico(), indice.primario(),
-                    indice.columnas().stream().map(c -> TableSchema.sinColumna(c, k)).toList()));
+        for (Index i : indices) {
+            schema.getIndices().add(crearIndice(schema, i.nombre(), i.unico(), i.primario(), i.columnas(), i.ruta()));
         }
     }
 
-    public Index crearIndice(TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas) {
+    // Crea el índice con las filas que ya existan, y comprueba que no tengan claves repetidas
+    public Index crearIndice(
+            TableSchema schema, String nombre, boolean unico, boolean primario, List<Integer> columnas, Index.Ruta ruta
+    ) {
 
         for (int columna : columnas) {
-            if (schema.getColumnas().get(columna).getTipo().equals("JSON")) {
-                throw new IllegalArgumentException("Una columna JSON no puede tener índice ni clave");
+            if (schema.getColumnas().get(columna).getTipo().equals("JSON") != (ruta != null)) {
+                throw new IllegalArgumentException(ruta == null
+                        ? "Una columna JSON no puede tener índice ni clave, pero un campo suyo sí: (columna ->> 'campo')"
+                        : "El índice " + nombre + " necesita una columna JSON");
             }
         }
 
-        Index indice = new Index(nombre, unico, primario, columnas, arbol.crear());
+        Index indice = new Index(nombre, unico, primario, columnas, arbol.crear(), ruta);
 
         for (Ubicacion ubicacion : filas(schema)) {
             comprobarUnico(schema, indice, ubicacion.fila().getValores());
@@ -528,13 +653,14 @@ public class StorageEngine {
     // La posición al final distingue las filas con la misma clave
     private static byte[] entrada(Index indice, Ubicacion ubicacion) {
 
-        byte[] clave = codificar(indice, clave(indice.columnas(), ubicacion.fila().getValores()), null);
+        byte[] clave = codificar(indice, indice.clave(ubicacion.fila().getValores()), null);
 
         return ByteBuffer.allocate(clave.length + 6).put(clave)
                 .putInt(ubicacion.pageId()).putShort((short) ubicacion.slot()).array();
     }
 
     private void indexar(Index indice, Ubicacion ubicacion) {
+        paginas.aliviar();
         arbol.insertar(indice.raiz(), entrada(indice, ubicacion));
     }
 
@@ -549,7 +675,7 @@ public class StorageEngine {
             return;
         }
 
-        List<Object> clave = clave(indice.columnas(), valores);
+        List<Object> clave = indice.clave(valores);
 
         if (clave.contains(null)) {
             return;

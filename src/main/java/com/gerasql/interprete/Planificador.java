@@ -24,9 +24,9 @@ class Planificador {
     private static final double IGUALDAD = 0.1;
     private static final double RANGO = 0.33;
 
-    // "columna operador valor". usadas son las otras tablas de las que depende el valor
+    // "campo operador valor". campo es la posición de una columna o un Index.Campo, como en Index.campos(). usadas son las otras tablas de las que depende el valor
     record Comparacion(
-            Ambito.Fuente fuente, int columna, String operador, Supplier<Object> valor, Set<Ambito.Fuente> usadas
+            Ambito.Fuente fuente, Object campo, String operador, Supplier<Object> valor, Set<Ambito.Fuente> usadas
     ) {
     }
 
@@ -174,9 +174,9 @@ class Planificador {
         double total = storage.estimarFilas(schema);
         double quedan = total;
 
-        Map<Integer, Supplier<Object>> iguales = new HashMap<>();
-        Map<Integer, Supplier<Object>> minimos = new HashMap<>();
-        Map<Integer, Supplier<Object>> maximos = new HashMap<>();
+        Map<Object, Supplier<Object>> iguales = new HashMap<>();
+        Map<Object, Supplier<Object>> minimos = new HashMap<>();
+        Map<Object, Supplier<Object>> maximos = new HashMap<>();
 
         for (Filtro filtro : filtros) {
             for (Comparacion c : filtro.comparaciones()) {
@@ -187,19 +187,19 @@ class Planificador {
 
                 // LIKE 'abc%': los dos límites del rango son el mismo prefijo
                 if (c.operador().equals("LIKE")) {
-                    if (minimos.putIfAbsent(c.columna(), c.valor()) == null | maximos.putIfAbsent(c.columna(), c.valor()) == null) {
+                    if (minimos.putIfAbsent(c.campo(), c.valor()) == null | maximos.putIfAbsent(c.campo(), c.valor()) == null) {
                         quedan *= RANGO * RANGO;
                     }
                     continue;
                 }
 
-                Map<Integer, Supplier<Object>> destino = switch (c.operador()) {
+                Map<Object, Supplier<Object>> destino = switch (c.operador()) {
                     case "=" -> iguales;
                     case ">", ">=" -> minimos;
                     default -> maximos;
                 };
 
-                if (destino.putIfAbsent(c.columna(), c.valor()) == null) {
+                if (destino.putIfAbsent(c.campo(), c.valor()) == null) {
                     quedan *= destino == iguales ? IGUALDAD : RANGO;
                 }
             }
@@ -216,9 +216,10 @@ class Planificador {
 
             mejor = new Acceso(leidasUnaVez::get, total, total * 0.5, quedan, false, "toda la tabla, en memoria");
 
-            if (!iguales.isEmpty()) {
+            Integer columna = (Integer) iguales.keySet().stream().filter(Integer.class::isInstance).findFirst().orElse(null);
 
-                int columna = iguales.keySet().iterator().next();
+            if (columna != null) {
+
                 Supplier<Map<Object, List<Ubicacion>>> tablaHash = unaVez(() -> agrupar(leidasUnaVez.get(), columna));
 
                 mejor = new Acceso(() -> {
@@ -233,14 +234,14 @@ class Planificador {
 
         for (Index indice : schema.getIndices()) {
 
-            List<Integer> columnas = indice.columnas();
+            List<?> columnas = indice.campos();
             int n = 0;
 
             while (n < columnas.size() && iguales.containsKey(columnas.get(n))) {
                 n++;
             }
 
-            Integer siguiente = n < columnas.size() ? columnas.get(n) : null;
+            Object siguiente = n < columnas.size() ? columnas.get(n) : null;
             Supplier<Object> minimo = minimos.get(siguiente);
             Supplier<Object> maximo = maximos.get(siguiente);
             boolean ordenado = !orden.isEmpty() && n + orden.size() <= columnas.size()
@@ -320,11 +321,12 @@ class Planificador {
         };
     }
 
-    private static String nombre(TableSchema schema, int columna) {
-        return schema.getColumnas().get(columna).getNombre();
+    private static String nombre(TableSchema schema, Object campo) {
+        return campo instanceof Index.Campo c ? c.ruta().texto(nombre(schema, c.columna()))
+                : schema.getColumnas().get((Integer) campo).getNombre();
     }
 
-    private static List<String> nombres(TableSchema schema, List<Integer> columnas) {
+    private static List<String> nombres(TableSchema schema, List<?> columnas) {
         return columnas.stream().map(k -> nombre(schema, k)).toList();
     }
 

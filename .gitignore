@@ -8,6 +8,7 @@ target/
 *.db
 *.db-wal
 *.db-huellas
+*.db-tmp
 *.db-log[12]
 *.log
 .env

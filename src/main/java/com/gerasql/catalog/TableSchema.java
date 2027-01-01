@@ -55,6 +55,12 @@ public class TableSchema {
         setColumnas(todas);
     }
 
+    public void cambiarColumna(int k, Column columna) {
+        List<Column> todas = new ArrayList<>(columnas);
+        todas.set(k, columna);
+        setColumnas(todas);
+    }
+
     // Sus índices ya no deben estar: se crean otra vez con las posiciones nuevas
     public void quitarColumna(int k) {
 
