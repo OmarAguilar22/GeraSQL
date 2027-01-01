@@ -1,5 +1,6 @@
 package com.gerasql.storage;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -67,6 +68,9 @@ public final class Transaccion {
 
     private boolean terminada;
 
+    private final long inicio = System.nanoTime();
+    private volatile boolean vencida;
+
     public Transaccion(Bloqueos bloqueos, boolean suelta) {
         this.bloqueos = bloqueos;
         this.suelta = suelta;
@@ -78,6 +82,17 @@ public final class Transaccion {
 
     public boolean isNecesitaExclusiva() {
         return necesitaExclusiva;
+    }
+
+    // Otra sesión la está esperando. Si lleva demasiado tiempo abierta, no podrá seguir
+    public void esperada() {
+        if (System.nanoTime() - inicio > bloqueos.maximo) {
+            vencida = true;
+        }
+    }
+
+    public boolean isVencida() {
+        return vencida;
     }
 
     // Ni cambió ni tiene bloqueado nada
@@ -153,6 +168,13 @@ public final class Transaccion {
     public static final class Bloqueos {
 
         private record Bloqueo(Set<Transaccion> titulares, boolean compartido) {
+        }
+
+        // Cuánto puede durar una transacción que hace esperar a otras, en nanosegundos
+        private volatile long maximo = Duration.ofMinutes(10).toNanos();
+
+        public void setMaximo(Duration maximo) {
+            this.maximo = maximo.toNanos();
         }
 
         private final Map<Object, Bloqueo> tomados = new HashMap<>();

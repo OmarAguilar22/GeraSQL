@@ -409,6 +409,7 @@ ROLLBACK;
 Varias transacciones pueden escribir a la vez si cambian filas distintas:
 
 - **Misma fila o misma clave única:** la segunda espera a que termine la primera, hasta 10 segundos. Después sigue con el valor ya confirmado.
+- **Transacciones largas:** si una lleva más de 10 minutos y otra la está esperando, su siguiente instrucción falla y se revierte entera. Mientras nadie la espere, puede durar lo que haga falta.
 - **Dos que se esperan una a la otra:** se detecta enseguida. Una se revierte con un error y la otra continúa. Vuelve a intentar la que falló.
 - **Lo que ves:** cada instrucción ve lo confirmado hasta ese momento, más tus propios cambios. Es el nivel `READ COMMITTED`, el normal en PostgreSQL.
 
@@ -522,7 +523,8 @@ CREATE USER ana PASSWORD 'una-clave-larga';
 GRANT SELECT, INSERT ON pedidos TO ana;
 GRANT CREATE TABLE, CREATE PROCEDURE TO ana;
 REVOKE INSERT ON pedidos FROM ana;
-ALTER USER ana PASSWORD 'otra-clave-larga';
+ALTER USER ana PASSWORD 'otra-clave-larga';                            -- un administrador
+ALTER USER ana PASSWORD 'otra-clave-larga' REPLACE 'una-clave-larga';  -- la propia ana
 DROP USER ana;
 ```
 
@@ -702,7 +704,7 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Límites
 
-- El servidor admite 50 sesiones por red y otras 50 desde el propio equipo. Además, 50 conexiones sin iniciar sesión desde cada IP, y 200 en total.
+- El servidor admite 50 sesiones por red y otras 50 desde el propio equipo. Además, cada IP puede abrir 50 conexiones sin iniciar sesión, y recupera una por segundo. Iniciar sesión no gasta. En total caben 200 sin sesión: si llegan más, se cierran las más antiguas. Esto frena un ataque, pero no sustituye al firewall.
 - Lo que devuelve una instrucción que cambia datos no puede pasar de 64 millones de caracteres. Un `SELECT` normal no tiene ese límite.
 - Un corte de luz puede perder las últimas anotaciones del registro de consultas, pero no los datos.
 - Las transacciones se reparten el trabajo por instrucciones: mientras una instrucción cambia filas, las de otras conexiones esperan a que acabe. Guardar en el disco no cuenta. Tampoco buscar las filas de un `UPDATE` o `DELETE` que recorre la tabla, salvo que su `WHERE` lleve una subconsulta o una función tuya.

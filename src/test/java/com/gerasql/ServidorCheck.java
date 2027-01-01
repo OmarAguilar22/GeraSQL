@@ -170,7 +170,7 @@ public class ServidorCheck {
         // Los administradores solo se cambian desde el servidor: perdería su llave
         try (Executor executor = SqlCheck.abrir(db)) {
             falla("cambio local", () -> executor.execute("DROP USER jefe"));
-            falla("cambio local", () -> executor.execute("ALTER USER admin PASSWORD 'otra-contraseña'"));
+            falla("cambio local", () -> executor.execute("ALTER USER admin PASSWORD 'otra-contraseña' REPLACE '" + ADMIN + "'"));
         }
 
         try (Executor executor = abrirServidor()) {
@@ -362,7 +362,7 @@ public class ServidorCheck {
                 // Cambiar una contraseña cierra las sesiones de ese usuario, salvo la que la cambia
                 admin.execute("ALTER USER ana PASSWORD 'secreto-nuevo-ana'");
                 falla("sesión con la contraseña anterior", () -> ana.execute("SELECT 1"));
-                admin.execute("ALTER USER admin PASSWORD 'secreto-nuevo-admin'");
+                admin.execute("ALTER USER admin PASSWORD 'secreto-nuevo-admin' REPLACE '" + ADMIN + "'");
                 admin.execute("SELECT 1");
             }
 

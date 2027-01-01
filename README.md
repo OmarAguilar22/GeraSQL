@@ -411,6 +411,7 @@ ROLLBACK;
 Several transactions can write at the same time if they change different rows:
 
 - **Same row or same unique key:** the second one waits for the first to finish, up to 10 seconds. Then it continues with the committed value.
+- **Long transactions:** if one has been open for more than 10 minutes and another is waiting for it, its next statement fails and everything is rolled back. While nobody waits for it, it can last as long as needed.
 - **Two that wait for each other:** this is detected at once. One is rolled back with an error and the other continues. Retry the one that failed.
 - **What you see:** each statement sees what was committed up to that moment, plus your own changes. This is the `READ COMMITTED` level, the default in PostgreSQL.
 
@@ -524,7 +525,8 @@ CREATE USER ana PASSWORD 'una-clave-larga';
 GRANT SELECT, INSERT ON pedidos TO ana;
 GRANT CREATE TABLE, CREATE PROCEDURE TO ana;
 REVOKE INSERT ON pedidos FROM ana;
-ALTER USER ana PASSWORD 'otra-clave-larga';
+ALTER USER ana PASSWORD 'otra-clave-larga';                            -- an administrator
+ALTER USER ana PASSWORD 'otra-clave-larga' REPLACE 'una-clave-larga';  -- ana, for their own account
 DROP USER ana;
 ```
 
@@ -704,7 +706,7 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 ## Limits
 
-- The server accepts 50 sessions over the network and another 50 from the same computer. Also, 50 connections that have not logged in from each IP, and 200 in total.
+- The server accepts 50 sessions over the network and another 50 from the same computer. Also, each IP can open 50 connections without logging in, and recovers one per second. Logging in does not use them up. There is room for 200 without a session in total: if more arrive, the oldest are closed. This slows down an attack, but does not replace a firewall.
 - What a statement that changes data returns cannot exceed 64 million characters. A normal `SELECT` does not have this limit.
 - A power cut can lose the last entries of the query log, but not your data.
 - Transactions share the work statement by statement: while one statement changes rows, those of other connections wait for it to finish. Saving to disk does not count. Neither does finding the rows of an `UPDATE` or `DELETE` that scans the table, unless its `WHERE` has a subquery or one of your functions.

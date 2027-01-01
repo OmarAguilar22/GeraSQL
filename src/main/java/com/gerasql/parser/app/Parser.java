@@ -351,7 +351,9 @@ public class Parser {
 
         expectPalabra("PASSWORD");
 
-        return new AlterUser(nombre, expect("STRING").getValor());
+        String password = expect("STRING").getValor();
+
+        return new AlterUser(nombre, password, avanzarSiPalabra("REPLACE") ? expect("STRING").getValor() : null);
     }
 
 
