@@ -43,6 +43,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -409,8 +410,9 @@ public class Interprete {
         for (TableSchema tabla : tablasVisibles(usuario)) {
             for (Index indice : tabla.getIndices()) {
                 for (int k = 0; k < indice.columnas().size(); k++) {
+                    String columna = tabla.getColumnas().get(indice.columnas().get(k)).getNombre();
                     filas.add(new Row(List.of(tabla.getTableName(), indice.nombre(), indice.unico(), indice.primario(), k + 1,
-                            tabla.getColumnas().get(indice.columnas().get(k)).getNombre())));
+                            indice.ruta() == null ? columna : indice.ruta().texto(columna))));
                 }
             }
         }
@@ -1023,19 +1025,61 @@ public class Interprete {
         return prefijo.toString();
     }
 
+    record RutaDe(Expression.Nombre columna, Index.Ruta ruta) {
+    }
+
+    // Lo que usa un índice sobre un campo JSON: columna -> paso ->> paso, con o sin CAST. null si no es eso
+    static RutaDe rutaDe(Expression expresion) {
+
+        String tipo = expresion instanceof Expression.Conversion c ? c.tipo() : "TEXT";
+        Expression actual = expresion instanceof Expression.Conversion c ? c.expresion() : expresion;
+        LinkedList<Object> pasos = new LinkedList<>();
+
+        while (actual instanceof Expression.Binaria b && b.operador().equals(pasos.isEmpty() ? "->>" : "->")
+                && b.derecha() instanceof Expression.Literal l && (l.valor() instanceof String || l.valor() instanceof Integer)) {
+            pasos.addFirst(l.valor());
+            actual = b.izquierda();
+        }
+
+        return !pasos.isEmpty() && actual instanceof Expression.Nombre nombre
+                ? new RutaDe(nombre, new Index.Ruta(List.copyOf(pasos), tipo)) : null;
+    }
+
+    private record CampoUsado(Ambito.Fuente fuente, Object campo, String tipo) {
+    }
+
+    // null si un índice no puede servir para buscar por esta expresión
+    private static CampoUsado campo(Expression expresion, Ambito ambito) {
+
+        RutaDe ruta = rutaDe(expresion);
+
+        if (ruta == null && !(expresion instanceof Expression.Nombre)) {
+            return null;
+        }
+
+        Ambito.Referencia referencia = ambito.resolver(ruta == null ? (Expression.Nombre) expresion : ruta.columna());
+
+        if (!ambito.fuentes.contains(referencia.fuente())) {
+            return null;
+        }
+
+        return ruta == null ? new CampoUsado(referencia.fuente(), referencia.indice(), referencia.columna().getTipo())
+                : new CampoUsado(referencia.fuente(), new Index.Campo(referencia.indice(), ruta.ruta()), Tipos.base(ruta.ruta().tipo()));
+    }
+
     private List<Planificador.Comparacion> comparaciones(Expression condicion, Ambito ambito, Contexto contexto) {
 
         List<Planificador.Comparacion> encontradas = new ArrayList<>();
 
         if (condicion instanceof Expression.Binaria b && b.operador().equals("LIKE")
-                && b.izquierda() instanceof Expression.Nombre nombre && esPatronFijo(b.derecha())) {
+                && esPatronFijo(b.derecha())) {
 
-            Ambito.Referencia referencia = ambito.resolver(nombre);
+            CampoUsado campo = campo(b.izquierda(), ambito);
             String prefijo = compilar(b.derecha(), ambito, contexto).valor().get() instanceof String patron ? prefijo(patron) : "";
 
-            if (!prefijo.isEmpty() && ambito.fuentes.contains(referencia.fuente()) && referencia.columna().getTipo().equals("TEXT")) {
+            if (!prefijo.isEmpty() && campo != null && campo.tipo().equals("TEXT")) {
                 encontradas.add(new Planificador.Comparacion(
-                        referencia.fuente(), referencia.indice(), "LIKE", () -> new Tipos.Prefijo(prefijo), Set.of()));
+                        campo.fuente(), campo.campo(), "LIKE", () -> new Tipos.Prefijo(prefijo), Set.of()));
             }
 
             return encontradas;
@@ -1051,18 +1095,14 @@ public class Interprete {
             Expression lado = alReves ? binaria.derecha() : binaria.izquierda();
             Expression otro = alReves ? binaria.izquierda() : binaria.derecha();
 
-            if (!(lado instanceof Expression.Nombre nombre)) {
-                continue;
-            }
+            CampoUsado campo = campo(lado, ambito);
 
-            Ambito.Referencia referencia = ambito.resolver(nombre);
-
-            if (!ambito.fuentes.contains(referencia.fuente())) {
+            if (campo == null) {
                 continue;
             }
 
             ambito.usadas = new HashSet<>();
-            String tipo = referencia.columna().getTipo();
+            String tipo = campo.tipo();
             Compilada compilada = adaptar(compilar(otro, ambito, contexto), otro, tipo);
             Set<Ambito.Fuente> usadas = ambito.usadas;
             ambito.usadas = null;
@@ -1072,10 +1112,10 @@ public class Interprete {
             Supplier<Object> valor = numerica
                     ? () -> Tipos.convertir(compilada.valor().get(), tipo, zona) : compilada.valor();
 
-            if (!usadas.contains(referencia.fuente())
+            if (!usadas.contains(campo.fuente())
                     && (!numerica || Tipos.comun(tipo, compilada.tipo()).equals(tipo))) {
                 encontradas.add(new Planificador.Comparacion(
-                        referencia.fuente(), referencia.indice(),
+                        campo.fuente(), campo.campo(),
                         alReves ? alReves(binaria.operador()) : binaria.operador(), valor, usadas
                 ));
             }
@@ -1510,7 +1550,7 @@ public class Interprete {
     // Existe siempre: se crea junto con la clave foránea
     private static Index indiceDe(TableSchema schema, List<Integer> columnas) {
         return schema.getIndices().stream()
-                .filter(i -> i.columnas().equals(columnas))
+                .filter(i -> i.ruta() == null && i.columnas().equals(columnas))
                 .max(Comparator.comparing(Index::unico))
                 .orElseThrow(() -> new IllegalStateException("Falta un índice en " + schema.getTableName()));
     }
@@ -2343,6 +2383,11 @@ public class Interprete {
     }
 
     // Lo que se guarda en una columna o variable: un texto se convierte si hace falta
+    // Al cambiar el tipo de una columna se admite lo mismo que con CAST
+    Object convertido(Column columna, Object valor) {
+        return asignable(columna, Tipos.convertir(valor, columna.getTipo(), zona));
+    }
+
     private Object asignable(Column columna, Object valor) {
         Object convertido = Tipos.asignar(valor, columna.getDeclaracion(), zona);
         StorageEngine.validarTipo(columna, convertido);

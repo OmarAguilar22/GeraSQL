@@ -35,6 +35,9 @@ public class Catalog {
     // Va tras el tipo de la columna, que nunca lo contiene: así vale el mismo formato
     private static final String DEFECTO = " DEFAULT ";
 
+    // Tras el nombre de un índice: el tipo y los pasos de su ruta. Un paso no puede contenerlo
+    public static final String RUTA = "\u0001";
+
     private static final int LONGITUD = 12;
     private static final int DATOS_PRIMERA = 16;
     private static final int DATOS = 12;
@@ -429,7 +432,7 @@ public class Catalog {
             salida.writeInt(schema.getIndices().size());
 
             for (Index indice : schema.getIndices()) {
-                salida.writeUTF(indice.nombre());
+                salida.writeUTF(indice.nombre() + ruta(indice.ruta()));
                 salida.writeBoolean(indice.unico());
                 salida.writeBoolean(indice.primario());
                 escribirEnteros(salida, indice.columnas());
@@ -470,6 +473,34 @@ public class Catalog {
         }
     }
 
+    // Cada paso lleva delante una letra: t si es un nombre y n si es una posición
+    private static String ruta(Index.Ruta ruta) {
+
+        if (ruta == null) {
+            return "";
+        }
+
+        StringBuilder texto = new StringBuilder(RUTA + ruta.tipo());
+        ruta.pasos().forEach(paso -> texto.append(RUTA).append(paso instanceof String ? 't' : 'n').append(paso));
+
+        return texto.toString();
+    }
+
+    private static Index.Ruta ruta(String[] partes) {
+
+        if (partes.length == 1) {
+            return null;
+        }
+
+        List<Object> pasos = new ArrayList<>();
+
+        for (String paso : List.of(partes).subList(2, partes.length)) {
+            pasos.add(paso.startsWith("t") ? paso.substring(1) : (Object) Integer.valueOf(paso.substring(1)));
+        }
+
+        return new Index.Ruta(pasos, partes[1]);
+    }
+
     private void leer(DataInputStream entrada, int firma) throws IOException {
 
         libre = entrada.readInt();
@@ -495,9 +526,10 @@ public class Catalog {
             schema.getNoNulas().addAll(leerEnteros(entrada));
 
             for (int i = entrada.readInt(); i > 0; i--) {
+                String[] partes = entrada.readUTF().split(RUTA, -1);
                 schema.getIndices().add(new Index(
-                        entrada.readUTF(), entrada.readBoolean(), entrada.readBoolean(), leerEnteros(entrada),
-                        firma == FIRMA ? entrada.readInt() : -1
+                        partes[0], entrada.readBoolean(), entrada.readBoolean(), leerEnteros(entrada),
+                        firma == FIRMA ? entrada.readInt() : -1, ruta(partes)
                 ));
             }
 

@@ -233,6 +233,20 @@ ALTER TABLE clientes DROP COLUMN nota;
 - `DROP COLUMN` reescribe la tabla y quita también los índices y claves foráneas de esa columna. Falla si otra tabla apunta a ella. No revisa vistas, funciones ni triggers: los que la usen fallarán al ejecutarse.
 - Una clave foránea puede unir `INT` con `BIGINT`.
 
+Y se cambian las que ya existen:
+
+```sql
+ALTER TABLE clientes ALTER COLUMN id TYPE BIGINT;
+ALTER TABLE clientes ALTER COLUMN puntos SET DEFAULT 10;
+ALTER TABLE clientes ALTER COLUMN puntos DROP DEFAULT;
+ALTER TABLE clientes RENAME COLUMN puntos TO saldo;
+```
+
+- `TYPE` convierte cada valor como lo haría `CAST`. Si alguno no se puede convertir o no cabe, la tabla queda como estaba.
+- Al pasar un `SERIAL` a `BIGINT`, se convierte en `BIGSERIAL`. Las columnas que apuntan a él pueden seguir siendo `INT`, pero cámbialas también si vas a pasar de 2 147 483 647.
+- `RENAME` no cambia vistas, funciones ni triggers. Al renombrar una columna `SERIAL`, su secuencia también cambia de nombre.
+- `DROP DEFAULT` en una columna `SERIAL` borra su secuencia: pasa a ser un entero normal.
+
 ### Identificadores automáticos y valores por defecto
 
 ```sql
@@ -261,7 +275,7 @@ ALTER TABLE productos ALTER COLUMN activo SET NOT NULL;
 - Una columna `SERIAL` usa la secuencia `TABLA_COLUMNA_SEQ`, que se borra con la tabla o la columna. Si insertas tú los números, ajústala después con `ALTER SEQUENCE ... RESTART WITH`.
 - Para conocer el número antes de insertar, pídelo con `SELECT NEXTVAL('productos_id_seq')` e insértalo tú.
 - Solo el dueño de una secuencia o un administrador puede usar `NEXTVAL`. Para insertar en la tabla no hace falta ese permiso.
-- `SERIAL` y `DEFAULT` se ponen al crear la tabla o añadir la columna. A una columna que ya existe no se le pueden poner.
+- `SERIAL` se pone al crear la tabla o añadir la columna, no a una que ya existe. `DEFAULT` se puede [cambiar después](#tablas-claves-e-índices).
 - Las secuencias son de 64 bits, y `NEXTVAL` devuelve un `BIGINT`. Una columna `SERIAL` se agota en 2 147 483 647: si esperas más filas, usa `BIGSERIAL`.
 
 ### Insertar y actualizar con una consulta
@@ -353,6 +367,16 @@ SELECT datos ->> 'envio', datos -> 'articulos' ->> 0 FROM pedidos WHERE id = 10;
 ```
 
 `->` devuelve JSON y `->>` texto. La posición en una lista empieza en 0.
+
+Para buscar rápido por un campo, crea un índice sobre él:
+
+```sql
+CREATE INDEX por_email ON pedidos (datos ->> 'email');
+CREATE INDEX por_edad ON pedidos (CAST(datos ->> 'edad' AS INT));
+SELECT id FROM pedidos WHERE datos ->> 'email' = 'ana@example.com';
+```
+
+La consulta debe usar la misma expresión que el índice, con el mismo `CAST` si lo lleva. También puede ser `UNIQUE`. Las filas que no tienen el campo cuentan como `NULL`.
 
 ### Funciones incluidas
 
@@ -658,11 +682,10 @@ java -cp "target/classes;target/test-classes" com.gerasql.ConectorCheck node ../
 
 - Un corte de luz puede perder las últimas anotaciones del registro de consultas, pero no los datos.
 - Escribe una sola transacción a la vez; las demás esperan.
-- Una transacción debe caber en memoria. También la tabla, al añadir una columna con `DEFAULT` o quitar una.
+- Una transacción debe caber en memoria. También la tabla, al añadir una columna con `DEFAULT`, quitar una o cambiar su tipo.
 - Si el programa no se cerró bien, al abrir se lee el archivo entero para comprobarlo. Si se cerró bien, cada página se comprueba al leerla.
 - `LIKE 'abc%'` usa el índice de la columna, como en MariaDB. Si el patrón empieza por `%` o `_`, o sale de una columna o variable, recorre toda la tabla.
-- Las columnas JSON no admiten índice.
-- No se puede cambiar el tipo ni el nombre de una columna.
+- Un índice sobre JSON es de un solo campo, y no se combina con otras columnas.
 - Una columna se puede llamar `case` o `distinct`. Si detrás va un signo menos, un paréntesis u otro nombre, escribe su tabla delante: `tabla.distinct - 1`.
 
 ## Desarrollo

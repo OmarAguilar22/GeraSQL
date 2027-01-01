@@ -145,6 +145,15 @@ public class Secuencias {
                 List.of(List.of(fila.fila().getValores().get(0), guardado(tabla, valor))));
     }
 
+    // Ninguna columna debe usar ya el nombre viejo
+    public void renombrar(String viejo, String nuevo) {
+
+        String nombre = viejo.toUpperCase(Locale.ROOT);
+
+        crear(nuevo, todas().get(nombre), incrementos().getOrDefault(nombre, 1L).intValue(), duenoDe(viejo));
+        eliminar(viejo);
+    }
+
     public void eliminar(String nombre) {
 
         StorageEngine.Ubicacion fila = buscar(nombre);
