@@ -18,6 +18,13 @@ public sealed interface Constraint {
             implements Constraint {
     }
 
+    // nombre es null si hay que generarlo
+    record Check(String nombre, String expresion) implements Constraint {
+    }
+
+    record QuitarCheck(String nombre) implements Constraint {
+    }
+
     record Tipo(String columna, String tipo) implements Constraint {
     }
 

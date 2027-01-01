@@ -71,6 +71,15 @@ public class ConsolaCheck {
             Salida red = ejecutar(ADMIN, "", consulta);
             comprobar(red.codigo() == 0 && red.texto().equals(fila.texto()), red);
 
+            // Un archivo por la entrada: admite comentarios, sigue tras un error y lo dice al salir
+            String[] entrada = {"--conectar", socket, "-U", "admin"};
+            Salida archivo = ejecutar(ADMIN, "-- Comentario\nSELECT 3 + 4;\n", entrada);
+            comprobar(archivo.codigo() == 0 && archivo.texto().contains("GeraSQL > ") && archivo.texto().contains("7"), archivo);
+            archivo = ejecutar(ADMIN, "SELECT * FROM no_existe;\nSELECT 3 + 4;\n", entrada);
+            comprobar(archivo.codigo() == 1 && archivo.texto().contains("7") && archivo.error().contains("fallaron: 1"), archivo);
+            archivo = ejecutar(ADMIN, "CREATE PROCEDURE x() AS\nBEGIN\n", entrada);
+            comprobar(archivo.codigo() == 1 && archivo.texto().contains("falta la línea con /"), archivo);
+
             Path copia = carpeta.resolve("copia.sql");
             esperar(0, "", ejecutar(ADMIN, "", "-p", puerto, "-U", "admin", "-c", "EXPORT DATABASE TO '" + copia + "'"));
             comprobar(Files.readString(copia).contains("CREATE TABLE"), copia);

@@ -93,7 +93,7 @@ public class Catalog {
         schemas.remove(schema.getTableName());
 
         // Si no, otra tabla con el mismo nombre heredaría los permisos
-        usuarios.values().forEach(u -> u.revocar(EnumSet.allOf(Privilege.class), schema.getTableName()));
+        usuarios.values().forEach(u -> u.revocar(Privilege.DE_TABLA, schema.getTableName()));
 
         guardar();
     }
@@ -157,6 +157,16 @@ public class Catalog {
     // Obtener todos los esquemas
     public Map<String, TableSchema> getSchemas() {
         return Map.copyOf(schemas);
+    }
+
+    public boolean puedeEjecutar(User usuario, String programa) {
+        return usuario.puede(Privilege.EXECUTE, programa);
+    }
+
+    // Al borrar un programa: si no, otro con el mismo nombre heredaría el permiso
+    public void olvidarEjecucion(String programa) {
+        usuarios.values().forEach(u -> u.revocar(Set.of(Privilege.EXECUTE), programa));
+        guardar();
     }
 
     public boolean puede(User usuario, Privilege privilegio, TableSchema schema) {
@@ -471,6 +481,14 @@ public class Catalog {
             salida.writeUTF(dueno.getKey());
             salida.writeUTF(dueno.getValue());
         }
+
+        for (TableSchema schema : schemas.values()) {
+            for (Check check : schema.getChecks()) {
+                salida.writeUTF(schema.getTableName());
+                salida.writeUTF(check.nombre());
+                salida.writeUTF(check.expresion());
+            }
+        }
     }
 
     // Cada paso lleva delante una letra: t si es un nombre y n si es una posición
@@ -562,6 +580,11 @@ public class Catalog {
 
         for (int d = entrada.readInt(); d > 0; d--) {
             duenos.put(entrada.readUTF(), entrada.readUTF());
+        }
+
+        // Al final: las bases de antes de CHECK terminan aquí, y así vale el mismo formato
+        while (entrada.available() > 0) {
+            schemas.get(entrada.readUTF()).getChecks().add(new Check(entrada.readUTF(), entrada.readUTF()));
         }
     }
 

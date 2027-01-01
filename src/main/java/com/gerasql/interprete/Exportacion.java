@@ -83,6 +83,11 @@ public final class Exportacion {
 
         // Cuando ya están todas las filas: una tabla puede apuntar a otra que va después
         for (TableSchema tabla : tablas) {
+
+            tabla.getChecks().forEach(check -> trozo.append("ALTER TABLE ").append(tabla.getTableName())
+                    .append(" ADD CONSTRAINT ").append(check.nombre())
+                    .append(" CHECK (").append(check.expresion()).append(");\n"));
+
             for (ForeignKey foranea : tabla.getForaneas()) {
                 trozo.append("ALTER TABLE ").append(tabla.getTableName())
                         .append(" ADD FOREIGN KEY ").append(columnas(tabla, foranea.columnas()))

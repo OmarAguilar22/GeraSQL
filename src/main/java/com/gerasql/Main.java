@@ -53,7 +53,8 @@ public class Main {
                 case "--jobs" -> abrirArchivo(consola, scanner, true);
                 case "--conectar" -> conectar(consola, scanner, Destino.leer(args, 1));
                 case "-h", "-p", "-U", "-c" -> conectar(consola, scanner, Destino.leer(args, 0));
-                case "--preparar" -> preparar(consola, scanner, ruta(args, 1), ruta(args, 2));
+                case "--preparar" -> preparar(consola, scanner, ruta(args, 1), ruta(args, 2),
+                        args.length > 3 ? ruta(args, 3) : null);
                 case "--servidor" -> servir(ruta(args, 1), ruta(args, 2), ruta(args, 3), args.length > 4 ? args[4] : null);
                 default -> throw new IllegalArgumentException("Opción no válida: " + args[0]);
             }
@@ -93,7 +94,7 @@ public class Main {
         if (posicion >= args.length) {
             throw new IllegalArgumentException(
                     "Uso: [--jobs | --conectar [SOCKET o IP:PUERTO] [-h IP] [-p PUERTO] [-U USUARIO] [-c SQL]"
-                            + " | --preparar BASE LLAVE | --servidor BASE LLAVE SOCKET [IP:PUERTO]]"
+                            + " | --preparar BASE LLAVE [CARPETA] | --servidor BASE LLAVE SOCKET [IP:PUERTO]]"
             );
         }
 
@@ -170,7 +171,7 @@ public class Main {
             }
 
             iniciarJobs(executor);
-            repl(scanner, executor);
+            repl(scanner, executor, consola == null);
         }
     }
 
@@ -239,7 +240,7 @@ public class Main {
                 }
 
                 if (correcta) {
-                    repl(scanner, cliente);
+                    repl(scanner, cliente, consola == null);
                     return;
                 }
 
@@ -314,13 +315,21 @@ public class Main {
     }
 
     // Crea la base si no existe, y la llave con la que la abrirá el servidor
-    private static void preparar(Console consola, Scanner scanner, Path base, Path llave) throws IOException {
+    // inicio es una carpeta con archivos .sql que se ejecutan la primera vez, o null
+    private static void preparar(
+            Console consola, Scanner scanner, Path base, Path llave, Path inicio
+    ) throws IOException {
         try (Executor executor = new Executor(base)) {
             exigirAcceso(consola, scanner, executor);
             executor.crearLlaveServidor(llave);
 
             // Conservarlo evita que los clientes tengan que volver a aceptar la huella
             if (!Files.exists(certificado(llave))) {
+
+                if (inicio != null) {
+                    Respaldo.iniciar(executor, inicio);
+                }
+
                 Tls.crearCertificado(certificado(llave));
             }
 
@@ -351,6 +360,14 @@ public class Main {
 
             if (!Files.exists(claveDeRed)) {
                 Pager.guardarSecreto(claveDeRed, ClaveDeRed.generar());
+            }
+
+            // En Docker, para los contenedores que compartan ese volumen. No lleva contraseñas de usuarios
+            String conexion = System.getenv("GERASQL_CONEXION");
+
+            if (conexion != null) {
+                Files.writeString(Path.of(conexion), "HUELLA=" + Tls.huella(certificado(llave))
+                        + "\nCLAVE_DE_RED=" + Files.readString(claveDeRed).trim() + "\n");
             }
 
             servidor.escucharRed(direccion(red), certificado(llave), Files.readString(claveDeRed));
@@ -528,11 +545,14 @@ public class Main {
         System.out.println();
     }
 
-    private static void repl(Scanner scanner, Conexion conexion) {
+    // esArchivo: la entrada no es una persona, que vería los errores. Entonces se sale con 1 si hubo alguno
+    private static void repl(Scanner scanner, Conexion conexion, boolean esArchivo) {
+
+        int fallos = 0;
 
         while (true) {
 
-            System.out.print(conexion.isEnTransaccion() ? "SQLAZO* > " : "SQLAZO > ");
+            System.out.print(conexion.isEnTransaccion() ? "GeraSQL* > " : "GeraSQL > ");
 
             // Fin de la entrada (Ctrl+Z / Ctrl+D)
             if (!scanner.hasNextLine()) {
@@ -541,7 +561,7 @@ public class Main {
 
             String input = scanner.nextLine().trim();
 
-            if (input.isEmpty()) {
+            if (input.isEmpty() || input.startsWith("--")) {
                 continue;
             }
 
@@ -554,6 +574,8 @@ public class Main {
                 input = leerPrograma(scanner, input);
 
                 if (input == null) {
+                    System.out.println("\nError: falta la línea con / al final del programa");
+                    fallos++;
                     break;
                 }
             }
@@ -571,7 +593,12 @@ public class Main {
 
                 // Puede fallar cuando ya se mostró una parte del resultado
                 System.out.println("\nError: " + e.getMessage());
+                fallos++;
             }
+        }
+
+        if (esArchivo && fallos > 0) {
+            throw new IllegalStateException("Instrucciones que fallaron: " + fallos);
         }
     }
 }

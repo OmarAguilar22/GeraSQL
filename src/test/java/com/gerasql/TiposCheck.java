@@ -233,7 +233,7 @@ public class TiposCheck {
         }
 
         falla("INSERT INTO n (id, p) VALUES (9, 123456789.00)");
-        falla("INSERT INTO n (id, p) VALUES (9, '5')");
+        falla("INSERT INTO n (id, f) VALUES (9, '5')");
         falla("INSERT INTO n (id) VALUES (9.0)");
         falla("INSERT INTO n (id) VALUES (3000000000)");
         falla("SELECT 1.0 / 0");

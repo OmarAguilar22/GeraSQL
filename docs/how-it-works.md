@@ -278,7 +278,7 @@ Functions, procedures, triggers and blocks go through the same parser. The inter
 - **The text is stored**, in the `SYS_OBJETOS` table. It is parsed again when the database opens.
 - **An anonymous block** is not stored: it is parsed, run and forgotten.
 - **If it fails halfway**, everything it did is undone.
-- **The permissions** of a stored program are the ones that its caller and its owner have in common.
+- **The permissions** of a stored program are the ones that its caller and its owner have in common. With `GRANT EXECUTE`, the owner's are enough for that caller.
 
 **Code:** `interprete/Rutinas.java`, `interprete/Ambito.java` and `interprete/Interprete.java`.
 

@@ -103,6 +103,8 @@ docker compose exec gerasql gerasql
 ```
 
 - `GERASQL_USUARIO` and `GERASQL_PUERTO`, also in `.env`, change the user and the port. The user and password are only used the first time, when the database is created.
+- **Startup files:** the `.sql` files of a folder mounted at `/inicio.d` run, sorted by name, when the database is created. If one fails, the container does not start: fix it and delete the database with `docker compose down -v`.
+- **For other containers,** the server writes `HUELLA` (fingerprint) and `CLAVE_DE_RED` (network key) to `/conexion/red.env`. Mount a volume at `/conexion` and share it with them, read-only. Whoever reads it still needs a user and its password.
 - `docker compose up -d --build` updates the server after changing the code.
 - `docker compose down` keeps the data. **`docker compose down -v` deletes it**, along with the key.
 - It is meant for development: the data and the key are in the same volume, and the password is in `.env`.
@@ -125,6 +127,8 @@ gerasql -U ana -c "SELECT * FROM pedidos"            # runs one query and exits
 | `-c` | One statement, `EXPORT DATABASE` included | Opens the console |
 
 Without installing, the same options go after `java -jar gerasql-1.0-SNAPSHOT.jar`.
+
+**A `.sql` file** runs with `gerasql -U ana < file.sql`. Each statement goes on one line, and a program ends with a `/` line. If one fails, it continues with the rest and exits with code 1.
 
 **In a script**, keep the password in the `GERASQL_CLIENTE_PASSWORD` variable and give `-U`. The result goes to standard output and errors to standard error, with exit code 1:
 
@@ -198,14 +202,14 @@ To write a quote inside a text, double it.
 | `VARCHAR(n)` | | Text of up to `n` characters. Anything longer is an error |
 | `BOOLEAN` | `BOOL` | `TRUE` or `FALSE` |
 | `DATE` | | `'2024-05-10'` |
-| `TIMESTAMP` | | Date and time without a zone |
+| `TIMESTAMP` | | Date and time without a zone. `CURRENT_TIMESTAMP` is stored as the session's local time |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | Exact moment, shown in the session's time zone |
 | `SERIAL`, `BIGSERIAL` | | `INT` or `BIGINT` that [increases by itself](#automatic-identifiers-and-default-values) |
 | `UUID` | | `GEN_RANDOM_UUID()` creates one |
 | `JSON` | `JSONB` | Validated when stored |
 | `BLOB` | `BYTEA` | Bytes: `X'00ff'` |
 
-A value can take up to 16 MB. `CAST(value AS TYPE)` converts between types.
+A value can take up to 16 MB. `CAST(value AS TYPE)` converts between types. A text such as `'89.50'` can be stored in a `DECIMAL` without `CAST`: that is how the connectors deliver it.
 
 ### Tables, keys and indexes
 
@@ -220,6 +224,18 @@ DELETE FROM pedidos WHERE total < 1;
 ```
 
 To add keys to an existing table, use `ALTER TABLE t ADD PRIMARY KEY (column)` and `ALTER TABLE t ADD FOREIGN KEY (column) REFERENCES other (column)`.
+
+`CHECK` rejects rows that do not meet a condition:
+
+```sql
+CREATE TABLE articulos (nombre TEXT, precio DECIMAL(10,2) CHECK (precio >= 0), hay INT);
+ALTER TABLE articulos ADD CONSTRAINT tope CHECK (hay BETWEEN 0 AND 100);
+ALTER TABLE articulos DROP CONSTRAINT tope;
+```
+
+- It accepts columns of the same table, values and system functions. If the result is `NULL`, the row is accepted.
+- Without a name it is called `CHECK_1`, `CHECK_2`... `SHOW CHECKS` lists them.
+- To rename or drop a column used by a `CHECK`, drop the `CHECK` first.
 
 You can also add and remove columns:
 
@@ -312,7 +328,7 @@ DELETE FROM pedidos WHERE id = 10 RETURNING *;
 
 ### Listing the tables
 
-`SHOW COLUMNS` shows the columns of every table you can read: type, whether they accept `NULL`, default value and position in the primary key. `SHOW INDEXES` and `SHOW FOREIGN KEYS` show the indexes and foreign keys of those tables, and `SHOW SEQUENCES`, the sequences you can use.
+`SHOW COLUMNS` shows the columns of every table you can read: type, whether they accept `NULL`, default value and position in the primary key. `SHOW INDEXES` and `SHOW FOREIGN KEYS` show the indexes and foreign keys of those tables; `SHOW CHECKS`, their conditions, and `SHOW SEQUENCES`, the sequences you can use.
 
 ### Schemas
 
@@ -524,6 +540,7 @@ The schedule works like cron: minute, hour, day, month and day of the week. Jobs
 CREATE USER ana PASSWORD 'una-clave-larga';
 GRANT SELECT, INSERT ON pedidos TO ana;
 GRANT CREATE TABLE, CREATE PROCEDURE TO ana;
+GRANT EXECUTE ON cobrar TO ana;
 REVOKE INSERT ON pedidos FROM ana;
 ALTER USER ana PASSWORD 'otra-clave-larga';                            -- an administrator
 ALTER USER ana PASSWORD 'otra-clave-larga' REPLACE 'una-clave-larga';  -- ana, for their own account
@@ -531,6 +548,8 @@ DROP USER ana;
 ```
 
 `CREATE USER ... PASSWORD '...' ADMIN` creates an administrator. Other users can only log in through the server, not by opening the file. The creation permissions are `TABLE`, `PROCEDURE`, `TRIGGER` and `JOB`.
+
+A program needs the permissions of its caller and those of its owner. **With `GRANT EXECUTE`, the owner's are enough:** `ana` can call `cobrar` even without access to the tables it uses. It works for functions, procedures and whole packages. Grant it only on programs that check what they receive.
 
 ## Encryption
 

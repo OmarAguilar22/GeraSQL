@@ -110,12 +110,13 @@ public final class Tipos {
                 : "BIGINT".equals(a) || "BIGINT".equals(b) ? "BIGINT" : "INT";
     }
 
-    // Un texto se puede guardar en cualquier columna que no sea numérica si tiene el formato correcto,
-    // cualquier número en DECIMAL y FLOAT, y un entero en INT y BIGINT si cabe
+    // Un texto se puede guardar en cualquier columna que no sea INT, BIGINT ni FLOAT si tiene el formato correcto,
+    // cualquier número en DECIMAL y FLOAT, un entero en INT y BIGINT si cabe, y un TIMESTAMPTZ en TIMESTAMP.
+    // DECIMAL admite texto porque los conectores lo entregan así, para no perder exactitud
     public static Object asignar(Object valor, String tipo, ZoneId zona) {
         boolean convertible = esEntero(tipo) ? valor instanceof Integer || valor instanceof Long
-                : esNumerico(base(tipo)) ? valor instanceof Number
-                : valor instanceof String;
+                : esNumerico(base(tipo)) ? valor instanceof Number || valor instanceof String && base(tipo).equals("DECIMAL")
+                : valor instanceof String || valor instanceof Instant && tipo.equals("TIMESTAMP");
         return convertible ? convertir(valor, tipo, zona) : valor;
     }
 
