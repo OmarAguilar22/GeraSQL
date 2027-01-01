@@ -375,18 +375,26 @@ public class Main {
     }
 
     // Mientras el programa está abierto, revisa los jobs cada pocos segundos
-    private static void iniciarJobs(Executor executor) {
+    static void iniciarJobs(Executor executor) {
 
         Thread hilo = new Thread(() -> {
             try {
-                while (true) {
-                    executor.ejecutarJobs(Instant.now());
+                // Tras un error de escritura no se puede seguir
+                while (!executor.isFallido()) {
+
+                    try {
+                        executor.ejecutarJobs(Instant.now());
+                    } catch (RuntimeException | Error e) {
+                        System.err.println("No se pudieron ejecutar los jobs, se intentará otra vez: " + e);
+                    }
+
                     Thread.sleep(10_000);
                 }
+
+                System.err.println("Los jobs se detuvieron: hubo un error de escritura");
+
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-            } catch (RuntimeException e) {
-                System.err.println("Los jobs se detuvieron: " + e.getMessage());
             }
         });
 

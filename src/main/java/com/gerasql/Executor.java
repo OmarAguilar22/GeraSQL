@@ -1023,6 +1023,16 @@ public class Executor implements Conexion {
             ponerAlDia();
             storage.setTransaccion(new Transaccion(bloqueos, true));
             return ejecutarPendientes(ahora);
+        } catch (RuntimeException | Error e) {
+
+            // Lo que quedara a medias lo guardaría la siguiente instrucción
+            if (e instanceof Error) {
+                pager.vaciarCache();
+            }
+
+            revertir();
+            throw e;
+
         } finally {
             turno.release();
         }

@@ -6,10 +6,13 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 // Lo que intentaría un usuario sin permisos, o alguien que solo alcanza el puerto. Ejecutar main
 public class AtaquesCheck {
@@ -27,7 +30,9 @@ public class AtaquesCheck {
 
         Path carpeta = Files.createTempDirectory("gerasql");
 
-        try {
+        try (JobsQueFallan jobs = new JobsQueFallan(carpeta.resolve("jobs.db"))) {
+
+            Main.iniciarJobs(jobs);
             copia(carpeta);
             sinPermiso(carpeta.resolve("permiso.db"));
             conexiones(carpeta);
@@ -36,6 +41,7 @@ public class AtaquesCheck {
                     "-Xmx64m", "-cp", System.getProperty("java.class.path"), AtaquesCheck.class.getName(),
                     carpeta.resolve("memoria.db").toString()).inheritIO().start();
             comprobar(hijo.waitFor() == 0, "falló la prueba de memoria");
+            comprobar(jobs.veces.await(20, TimeUnit.SECONDS), "un error detuvo los jobs");
 
         } finally {
             try (var archivos = Files.list(carpeta)) {
@@ -47,6 +53,21 @@ public class AtaquesCheck {
         }
 
         System.out.println("OK");
+    }
+
+    private static class JobsQueFallan extends Executor {
+
+        private final CountDownLatch veces = new CountDownLatch(2);
+
+        JobsQueFallan(Path db) {
+            super(db);
+        }
+
+        @Override
+        public int ejecutarJobs(Instant ahora) {
+            veces.countDown();
+            throw new OutOfMemoryError("de prueba");
+        }
     }
 
     private static Executor abrir(Path db) {
@@ -128,6 +149,11 @@ public class AtaquesCheck {
 
         Tls.crearCertificado(certificado);
 
+        if (Files.getFileStore(carpeta).supportsFileAttributeView("posix")) {
+            comprobar(PosixFilePermissions.toString(Files.getPosixFilePermissions(certificado)).endsWith("------"),
+                    "otros pueden leer el certificado");
+        }
+
         Executor executor = new Executor(db, carpeta.resolve("testigo"));
         executor.abrirConLlave(Files.readString(llave).toCharArray());
 
@@ -144,6 +170,20 @@ public class AtaquesCheck {
             }
         });
         hilo.start();
+
+        // Con una clave mal escrita falla cada conexión, pero se siguen atendiendo las demás
+        try (Servidor malo = new Servidor(SqlCheck.abrir(carpeta.resolve("malo.db")), carpeta.resolve("s2"),
+                Duration.ofSeconds(30), Duration.ofSeconds(5))) {
+
+            int puerto = malo.escucharRed(new InetSocketAddress(equipo, 0), certificado, "mala");
+
+            for (int i = 0; i < 3; i++) {
+                try (Socket otra = new Socket(equipo, puerto)) {
+                    otra.setSoTimeout(5000);
+                    comprobar(otra.getInputStream().read() == -1, "debía cerrar la conexión");
+                }
+            }
+        }
 
         List<AutoCloseable> abiertas = new ArrayList<>();
 
