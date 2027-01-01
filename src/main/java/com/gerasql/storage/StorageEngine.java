@@ -308,6 +308,28 @@ public class StorageEngine {
         anotarEspacio(schema, ubicacion.pageId(), pagina);
     }
 
+    public List<Ubicacion> filasDePagina(TableSchema schema, int pageId) {
+
+        Page pagina = paginas.pagina(pageId);
+        List<Ubicacion> filas = new ArrayList<>();
+
+        for (int slot = 0; slot < pagina.getNumSlots(); slot++) {
+
+            byte[] bytes = pagina.leer(slot);
+
+            if (bytes != null) {
+                filas.add(ubicar(schema, pageId, slot, bytes));
+            }
+        }
+
+        return filas;
+    }
+
+    // -1 si es la última
+    public int paginaSiguiente(int pageId) {
+        return paginas.pagina(pageId).getNextPageId();
+    }
+
     public List<Ubicacion> recorrer(TableSchema schema) {
         List<Ubicacion> filas = new ArrayList<>();
         filas(schema).forEach(filas::add);

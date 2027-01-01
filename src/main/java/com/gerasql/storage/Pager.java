@@ -14,6 +14,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -24,6 +25,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.IntFunction;
 
 // Archivo: el bloque 0 es el encabezado de Cifrado y la página N está cifrada en el bloque N + 1.
 // Página 0: firma, nextFreePageId y el principio del Catalog.
@@ -47,6 +49,8 @@ public final class Pager implements Paginas, AutoCloseable {
 
     // Tras un error de escritura, la memoria y el disco pueden no coincidir
     private volatile boolean fallido;
+
+    private static final String FALLIDO = "Hubo un error de escritura: cierra y vuelve a abrir la base de datos";
 
     private Cifrado cifrado = new Cifrado();
 
@@ -104,14 +108,35 @@ public final class Pager implements Paginas, AutoCloseable {
     // Tras cambiar la clave o el formato conviene no dejar lo anterior en el archivo
     private boolean aplicarYa;
 
-    // Lo último que se escribió en el WAL, y lo último que ya sobrevive a un corte de luz
-    private record Confirmado(long commit, long catalogo, long contador, byte[] sello) {
+    private record Confirmado(long commit, long catalogo) {
     }
 
-    private volatile Confirmado escrito = new Confirmado(0, 0, 0, null);
+    // Lo último que confirmó una transacción, lo último que está en el WAL y lo último que sobrevive a un corte de luz
+    private volatile Confirmado escrito = new Confirmado(0, 0);
+    private Confirmado enWal = escrito;
     private volatile Confirmado durable = escrito;
 
+    // Páginas confirmadas que aún no están en el WAL. Quien tiene el turno solo las deja aquí: cifrarlas y escribirlas
+    // juntas, sin el turno, evita repetir las que cambiaron varias transacciones
+    private TreeMap<Integer, Page> porEscribir = new TreeMap<>();
+
+    // Las que se están escribiendo
+    private TreeMap<Integer, Page> escribiendo = new TreeMap<>();
+
+    // El último commit que cambió cada página, desde que se abrió la base. Solo con el turno
+    private final Map<Integer, Long> ultimoCambio = new HashMap<>();
+
+    // Protege escrito, porEscribir y escribiendo
+    private final Object cola = new Object();
+
+    // Protege el WAL, merkle y el sello. Se puede pedir teniendo el turno, pero no al revés
     private final Object disco = new Object();
+
+    // Lo tiene quien espera al disco. Aparte, para que mientras tanto otros escriban en el WAL. Se pide antes que disco
+    private final Object sincronia = new Object();
+
+    // El que selló lo que está en el WAL
+    private Cifrado cifradoWal;
 
     // Cuántas instantáneas hay abiertas de cada commit
     private final TreeMap<Long, Integer> instantaneas = new TreeMap<>();
@@ -554,8 +579,7 @@ public final class Pager implements Paginas, AutoCloseable {
         // Los formatos sin sello tampoco tienen contador
         boolean conSello = cifrado.firma() == Cifrado.FIRMA || cifrado.firma() == Cifrado.FIRMA_V4;
 
-        escrito = new Confirmado(0, 0, conSello ? cifrado.contador() : 0, conSello ? cifrado.sello() : null);
-        durable = escrito;
+        cifradoWal = cifrado;
 
         if (testigo != null && conSello) {
             testigo.comprobar(cifrado.contador(), cifrado.sello());
@@ -572,10 +596,15 @@ public final class Pager implements Paginas, AutoCloseable {
     // Las versiones que ya existen siguen usando el objeto anterior, con su clave
     private void modificarCifrado() {
         if (anterior == null) {
+
+            // Lo que falta por escribir lleva el sello del anterior
+            synchronized (disco) {
+                vaciarCola();
+            }
+
             anterior = cifrado;
             cifrado = cifrado.copia();
         }
-        aplicarYa = true;
     }
 
     // null si no tiene
@@ -680,6 +709,11 @@ public final class Pager implements Paginas, AutoCloseable {
         private Escritura() {
         }
 
+        // true si la página puede no ser la misma que en la foto de ese commit
+        public boolean cambioDesde(int pageId, long commit) {
+            return sucias.containsKey(pageId) || ultimoCambio.getOrDefault(pageId, 0L) > commit;
+        }
+
         public boolean tieneCambios() {
             return !sucias.isEmpty();
         }
@@ -706,7 +740,7 @@ public final class Pager implements Paginas, AutoCloseable {
                 return releidas.computeIfAbsent(pageId, id -> Page.soloLectura(leerTemporal(id, fuera)));
             }
 
-            return sucia instanceof Page pagina ? Page.soloLectura(pagina.bytes()) : leer(pageId, escrito.commit());
+            return sucia instanceof Page pagina ? Page.soloLectura(pagina.bytes()) : leerUltima(pageId);
         }
 
         @Override
@@ -724,7 +758,7 @@ public final class Pager implements Paginas, AutoCloseable {
             }
 
             Page pagina = new Page(sucia instanceof Fuera fuera ? leerTemporal(pageId, fuera)
-                    : leer(pageId, escrito.commit()).bytes().clone());
+                    : leerUltima(pageId).bytes().clone());
 
             poner(pageId, pagina);
 
@@ -863,46 +897,60 @@ public final class Pager implements Paginas, AutoCloseable {
             abiertas.remove(this);
         }
 
-        // Cifra cada página al escribirla, y al final el sello de todas
-        private Iterator<Map.Entry<Integer, byte[]>> bloques() {
-
-            Iterator<Map.Entry<Integer, Object>> paginas = sucias.entrySet().iterator();
-
-            return new Iterator<>() {
-
-                private boolean sellado;
-
-                @Override
-                public boolean hasNext() {
-                    return !sellado;
-                }
-
-                @Override
-                public Map.Entry<Integer, byte[]> next() {
-
-                    if (!paginas.hasNext()) {
-                        sellado = true;
-                        return Map.entry(0, cifrado.sellar(merkle.raiz()));
-                    }
-
-                    Map.Entry<Integer, Object> sucia = paginas.next();
-                    int pageId = sucia.getKey();
-                    byte[] bloque = cifrado.cifrarPagina(pageId, sucia.getValue() instanceof Page pagina ? pagina.bytes()
-                            : leerTemporal(pageId, (Fuera) sucia.getValue()));
-
-                    merkle.poner(pageId, Cifrado.huella(bloque));
-
-                    return Map.entry(pageId + 1, bloque);
-                }
-            };
+        private byte[] bytes(int pageId) {
+            return sucias.get(pageId) instanceof Page pagina ? pagina.bytes() : leerTemporal(pageId, (Fuera) sucias.get(pageId));
         }
+    }
+
+    // Cifra cada página al escribirla, y al final el sello de todas
+    private Iterator<Map.Entry<Integer, byte[]>> bloques(Iterator<Integer> paginas, IntFunction<byte[]> bytes) {
+        return new Iterator<>() {
+
+            private boolean sellado;
+
+            @Override
+            public boolean hasNext() {
+                return !sellado;
+            }
+
+            @Override
+            public Map.Entry<Integer, byte[]> next() {
+
+                if (!paginas.hasNext()) {
+                    sellado = true;
+                    return Map.entry(0, cifradoWal.sellar(merkle.raiz()));
+                }
+
+                int pageId = paginas.next();
+                byte[] bloque = cifradoWal.cifrarPagina(pageId, bytes.apply(pageId));
+
+                merkle.poner(pageId, Cifrado.huella(bloque));
+
+                return Map.entry(pageId + 1, bloque);
+            }
+        };
+    }
+
+    // Lo último que confirmó cualquier transacción. Solo con el turno
+    private Page leerUltima(int pageId) {
+
+        synchronized (cola) {
+
+            Page pagina = porEscribir.getOrDefault(pageId, escribiendo.get(pageId));
+
+            if (pagina != null && !fallido) {
+                return pagina;
+            }
+        }
+
+        return leer(pageId, Long.MAX_VALUE);
     }
 
     // La versión más reciente de la página hasta ese commit
     private Page leer(int pageId, long commit) {
 
         if (fallido) {
-            throw new IllegalStateException("Hubo un error de escritura: cierra y vuelve a abrir la base de datos");
+            throw new IllegalStateException(FALLIDO);
         }
 
         aplicacion.readLock().lock();
@@ -958,8 +1006,8 @@ public final class Pager implements Paginas, AutoCloseable {
         };
     }
 
-    // Escribe en el WAL las páginas modificadas, como una sola transacción. Devuelve su número:
-    // no está confirmada hasta llamar a confirmar, que ya no necesita que los demás esperen
+    // Los demás ya ven los cambios al escribir, pero no están en el disco hasta llamar a confirmar con el número que
+    // devuelve, que ya no necesita el turno
     public long commit() {
         return commit(principal);
     }
@@ -972,14 +1020,87 @@ public final class Pager implements Paginas, AutoCloseable {
             return escrito.commit();
         }
 
+        if (fallido) {
+            throw new IllegalStateException(FALLIDO);
+        }
+
         long commit = escrito.commit() + 1;
+        Confirmado nuevo = new Confirmado(commit, escritura.cambioCatalogo ? commit : escrito.catalogo());
+
+        if (anterior != null || escritura.usaTemporal) {
+
+            // Otra clave, o páginas que no están en memoria
+            synchronized (disco) {
+                vaciarCola();
+                cifradoWal = cifrado;
+                aplicarYa |= anterior != null;
+                escribirEnWal(sucias.navigableKeySet(), escritura::bytes, nuevo);
+                escrito = nuevo;
+            }
+
+        } else {
+            synchronized (cola) {
+                sucias.forEach((pageId, sucia) -> porEscribir.put(pageId, Page.soloLectura(((Page) sucia).bytes())));
+                escrito = nuevo;
+            }
+        }
+
+        sucias.keySet().forEach(pageId -> ultimoCambio.put(pageId, commit));
+
+        for (Escritura otra : abiertas) {
+            otra.obsoleta |= otra != escritura && !Collections.disjoint(otra.sucias.keySet(), sucias.keySet());
+        }
+
+        boolean cambioCifrado = anterior != null;
+        anterior = null;
+        escritura.vaciar();
+
+        if (cambioCifrado) {
+            confirmar(commit);
+        }
+
+        return commit;
+    }
+
+    // Hay que tener disco
+    private void vaciarCola() {
+
+        Confirmado ultimo;
+        TreeMap<Integer, Page> paginas;
+
+        synchronized (cola) {
+
+            if (porEscribir.isEmpty()) {
+                return;
+            }
+
+            ultimo = escrito;
+            paginas = porEscribir;
+            escribiendo = paginas;
+            porEscribir = new TreeMap<>();
+        }
+
+        escribirEnWal(paginas.navigableKeySet(), pageId -> paginas.get(pageId).bytes(), ultimo);
+        paginas.forEach((pageId, pagina) -> guardarEnCache(new Clave(pageId, ultimo.commit()), pagina));
+
+        synchronized (cola) {
+            escribiendo = new TreeMap<>();
+        }
+    }
+
+    // Como una sola transacción: tras un corte están todas las páginas o ninguna
+    private void escribirEnWal(Set<Integer> paginas, IntFunction<byte[]> bytes, Confirmado ultimo) {
+
+        if (fallido) {
+            throw new IllegalStateException(FALLIDO);
+        }
 
         try {
 
-            wal.agregar(sucias.size() + 1, escritura.bloques()).forEach((id, posicion) -> {
+            wal.agregar(paginas.size() + 1, bloques(paginas.iterator(), bytes)).forEach((id, posicion) -> {
                 if (id > 0) {
-                    versiones.merge(id - 1, new Version(commit, posicion, cifrado, null),
-                            (vieja, nueva) -> new Version(commit, posicion, cifrado, vieja));
+                    versiones.merge(id - 1, new Version(ultimo.commit(), posicion, cifradoWal, null),
+                            (vieja, nueva) -> new Version(nueva.commit(), nueva.posicion(), nueva.cifrado(), vieja));
                 }
             });
 
@@ -988,27 +1109,7 @@ public final class Pager implements Paginas, AutoCloseable {
             throw new IllegalStateException("No se pudo escribir en disco: " + e.getMessage(), e);
         }
 
-        sucias.forEach((pageId, sucia) -> {
-
-            if (sucia instanceof Page pagina) {
-                guardarEnCache(new Clave(pageId, commit), Page.soloLectura(pagina.bytes()));
-            }
-
-            for (Escritura otra : abiertas) {
-                otra.obsoleta |= otra != escritura && otra.sucias.containsKey(pageId);
-            }
-        });
-
-        escrito = new Confirmado(commit, escritura.cambioCatalogo ? commit : escrito.catalogo(),
-                cifrado.contador(), cifrado.sello());
-        anterior = null;
-        escritura.vaciar();
-
-        if (aplicarYa || wal.tamano() > siguienteAplicacion) {
-            aplicarWal();
-        }
-
-        return commit;
+        enWal = ultimo;
     }
 
     // Cambia solo cuando cambia el catálogo
@@ -1016,7 +1117,7 @@ public final class Pager implements Paginas, AutoCloseable {
         return escrito.catalogo();
     }
 
-    // El número de la última transacción escrita, aunque aún no esté confirmada
+    // El número de la última transacción, aunque aún no esté en el disco
     public long ultimoCommit() {
         return escrito.commit();
     }
@@ -1029,32 +1130,65 @@ public final class Pager implements Paginas, AutoCloseable {
         }
 
         synchronized (disco) {
+            vaciarCola();
+        }
+
+        synchronized (sincronia) {
 
             if (durable.commit() >= commit) {
                 return;
             }
 
-            if (fallido) {
-                throw new IllegalStateException("Hubo un error de escritura: cierra y vuelve a abrir la base de datos");
-            }
+            if (sincronizar()) {
+                synchronized (disco) {
 
-            Confirmado ultimo = escrito;
+                    // Otros pudieron escribir en el WAL mientras tanto
+                    if (enWal != durable) {
+                        sincronizar();
+                    }
 
-            try {
-
-                wal.sincronizar();
-
-                if (testigo != null) {
-                    testigo.guardar(ultimo.contador(), ultimo.sello());
+                    aplicarWal();
                 }
+            }
+        }
+    }
 
-            } catch (IOException e) {
-                fallido = true;
-                throw new UncheckedIOException("No se pudo escribir en disco: " + e.getMessage(), e);
+    // Devuelve true si toca pasar el WAL al archivo. Hay que tener sincronia
+    private boolean sincronizar() {
+
+        Confirmado ultimo;
+        long contador;
+        byte[] sello;
+        boolean aplicar;
+
+        synchronized (disco) {
+
+            if (fallido) {
+                throw new IllegalStateException(FALLIDO);
             }
 
-            durable = ultimo;
+            ultimo = enWal;
+            contador = cifradoWal.contador();
+            sello = cifradoWal.sello();
+            aplicar = aplicarYa || wal.tamano() > siguienteAplicacion;
         }
+
+        try {
+
+            wal.sincronizar();
+
+            if (testigo != null) {
+                testigo.guardar(contador, sello);
+            }
+
+        } catch (IOException e) {
+            fallido = true;
+            throw new UncheckedIOException("No se pudo escribir en disco: " + e.getMessage(), e);
+        }
+
+        durable = ultimo;
+
+        return aplicar;
     }
 
     // Con lecturas constantes nunca habría un momento libre: las nuevas ya ven lo último, así que basta
@@ -1065,7 +1199,7 @@ public final class Pager implements Paginas, AutoCloseable {
 
         synchronized (instantaneas) {
 
-            while (!instantaneas.isEmpty() && instantaneas.firstKey() < escrito.commit()) {
+            while (!instantaneas.isEmpty() && instantaneas.firstKey() < durable.commit()) {
 
                 long falta = (limite - System.nanoTime()) / 1_000_000;
 
@@ -1085,10 +1219,9 @@ public final class Pager implements Paginas, AutoCloseable {
         return true;
     }
 
-    // Pasa el WAL al archivo, si nadie está leyendo una versión anterior. Lo llama quien escribe
+    // Pasa el WAL al archivo, si nadie está leyendo una versión anterior. Hay que tener sincronia y disco, y haber
+    // sincronizado el WAL
     private void aplicarWal() {
-
-        confirmar(escrito.commit());
 
         if (!esperarLectores()) {
             aplicarYa = false;
@@ -1105,7 +1238,7 @@ public final class Pager implements Paginas, AutoCloseable {
                 escribirBloque(canal, pagina.getKey() + 1, wal.leer(pagina.getValue().posicion()));
             }
 
-            escribirBloque(canal, 0, cifrado.encabezado());
+            escribirBloque(canal, 0, cifradoWal.encabezado());
             canal.force(true);
 
             aplicacion.writeLock().lock();
@@ -1132,7 +1265,7 @@ public final class Pager implements Paginas, AutoCloseable {
                 }
 
                 versiones.clear();
-                cifradoArchivo = cifrado;
+                cifradoArchivo = cifradoWal;
                 wal.vaciar();
 
             } finally {
@@ -1173,6 +1306,10 @@ public final class Pager implements Paginas, AutoCloseable {
         @Override
         public Page pagina(int pageId) {
             return leer(pageId, confirmado.commit());
+        }
+
+        public long commit() {
+            return confirmado.commit();
         }
 
         // Cambia solo cuando cambia el catálogo
@@ -1238,9 +1375,18 @@ public final class Pager implements Paginas, AutoCloseable {
     public void close() {
 
         try {
-            if (!fallido && archivo.getChannel().isOpen() && !versiones.isEmpty()) {
+            if (!fallido && archivo.getChannel().isOpen()) {
+
                 principal.vaciar();
-                aplicarWal();
+                confirmar(escrito.commit());
+
+                synchronized (sincronia) {
+                    synchronized (disco) {
+                        if (!versiones.isEmpty()) {
+                            aplicarWal();
+                        }
+                    }
+                }
             }
 
             if (archivo.getChannel().isOpen()) {

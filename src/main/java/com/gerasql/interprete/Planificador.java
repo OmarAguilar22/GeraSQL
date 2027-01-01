@@ -47,7 +47,8 @@ class Planificador {
     ) {
     }
 
-    record Plan(List<Nivel> niveles, boolean ordenado, List<String> texto) {
+    // entera: lee todas las filas de la primera tabla
+    record Plan(List<Nivel> niveles, boolean ordenado, boolean entera, List<String> texto) {
     }
 
     // coste y filas son por cada vez que se usa; preparacion se paga una sola vez
@@ -94,6 +95,7 @@ class Planificador {
         List<String> texto = new ArrayList<>();
         double filas = 1;
         boolean ordenado = false;
+        boolean entera = false;
 
         while (!restantes.isEmpty()) {
 
@@ -131,6 +133,7 @@ class Planificador {
 
             if (niveles.isEmpty()) {
                 ordenado = elegido.ordenado() && ultima == -1;
+                entera = elegido.texto().startsWith("toda la tabla");
             }
 
             restantes.remove(mejor);
@@ -158,7 +161,7 @@ class Planificador {
             ));
         }
 
-        return new Plan(niveles, ordenado, texto);
+        return new Plan(niveles, ordenado, entera, texto);
     }
 
     private Supplier<Iterable<Ubicacion>> todas(TableSchema schema) {

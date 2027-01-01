@@ -43,6 +43,7 @@ public class TransaccionesCheck {
             paraCambiar();
             estructura();
             grande();
+            recorriendo();
             alAzar();
             executor.close();
 
@@ -322,6 +323,69 @@ public class TransaccionesCheck {
         revisar("m", "id");
 
         Transaccion.maxCambios = antes;
+    }
+
+    // Un UPDATE que recorre la tabla busca sus filas antes de tener el turno: lo que cambie mientras tanto también cuenta
+    private static void recorriendo() throws Exception {
+
+        a.execute("CREATE TABLE r (id INT PRIMARY KEY, v INT, n INT, s TEXT)");
+        a.execute("DO BEGIN FOR i IN 1..3000 DO INSERT INTO r VALUES (i, MOD(i, 10), 0, 'abc'); END FOR; END");
+
+        a.execute("BEGIN");
+        a.execute("UPDATE r SET v = 100 WHERE id = 11");
+        a.execute("UPDATE r SET v = 1, s = '" + "l".repeat(7000) + "' WHERE id = 12");
+        a.execute("DELETE FROM r WHERE id = 21");
+        a.execute("DO BEGIN FOR i IN 4001..4200 DO INSERT INTO r VALUES (i, 1, 0, '" + "x".repeat(500) + "'); END FOR; END");
+        CompletableFuture<String> espera = esperando(b, "UPDATE r SET n = n + 1 WHERE v + 0 = 1");
+        a.execute("COMMIT");
+        espera.get(5, TimeUnit.SECONDS);
+        igual("499 499", a, "SELECT COUNT(*), SUM(n) FROM r WHERE v = 1");
+        igual("499", a, "SELECT SUM(n) FROM r");
+
+        // También ve los cambios de su propia transacción
+        a.execute("BEGIN");
+        a.execute("UPDATE r SET v = 50 WHERE id <= 20");
+        a.execute("INSERT INTO r VALUES (5000, 50, 0, 'x')");
+        a.execute("DELETE FROM r WHERE id = 1");
+        a.execute("UPDATE r SET n = 1000 WHERE v + 0 = 50");
+        igual("20", a, "SELECT COUNT(*) FROM r WHERE n = 1000");
+        a.execute("DELETE FROM r WHERE v + 0 = 50");
+        a.execute("ROLLBACK");
+        igual("3199 499", a, "SELECT COUNT(*), SUM(n) FROM r");
+
+        // Las filas cambiaron de sitio y de columnas
+        a.execute("BEGIN");
+        a.execute("ALTER TABLE r ADD COLUMN z INT DEFAULT 5");
+        a.execute("ALTER TABLE r DROP COLUMN s");
+        espera = esperando(b, "DELETE FROM r WHERE v + 0 = 2");
+        a.execute("COMMIT");
+        espera.get(5, TimeUnit.SECONDS);
+        igual("0 2900 5", a, "SELECT COUNT(CASE WHEN v = 2 THEN 1 END), COUNT(*), MIN(z) FROM r");
+        revisar("r", "id");
+
+        // Ningún incremento se pierde, aunque cada fila la cambien todos
+        a.execute("UPDATE r SET n = 0");
+        List<CompletableFuture<Void>> hilos = new ArrayList<>();
+
+        for (int h = 0; h < 6; h++) {
+            int hilo = h;
+            Executor.Sesion sesion = executor.abrirSesion("admin", CLAVE);
+            hilos.add(CompletableFuture.runAsync(() -> {
+                for (int i = 0; i < 20; i++) {
+                    sesion.execute("UPDATE r SET n = n + 1 WHERE v + 0 = " + (hilo + i) % 2 * 3);
+                    sesion.execute("INSERT INTO r VALUES (" + (10_000 + hilo * 100 + i) + ", 77, 0, 0)");
+                    sesion.execute("DELETE FROM r WHERE id + 0 = " + (10_000 + hilo * 100 + i));
+                }
+            }));
+        }
+
+        for (CompletableFuture<Void> hilo : hilos) {
+            hilo.get(40, TimeUnit.SECONDS);
+        }
+
+        igual("60 60 2900", a, "SELECT MIN(CASE WHEN v IN (0, 3) THEN n END), MAX(n), COUNT(*) FROM r");
+        igual("0", a, "SELECT SUM(n) FROM r WHERE v NOT IN (0, 3)");
+        revisar("r", "id");
     }
 
     // Varios clientes mueven saldo entre cuentas, añaden y borran filas, y a veces se arrepienten
