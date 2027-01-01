@@ -739,3 +739,7 @@ On Linux, the separator is `:` instead of `;`.
 Work goes from `feature/trabajo` to `develop`, then to `release/qa` for testing, and reaches `master` once it is stable.
 
 Do not commit `.db` or `.db-log` files, `.sql` backups or the key folder.
+
+## License
+
+[MIT](LICENSE): anyone can use, modify and distribute it.
