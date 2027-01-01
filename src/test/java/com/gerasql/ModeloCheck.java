@@ -293,6 +293,7 @@ public class ModeloCheck {
         reabrir("admin", "secreto-admin");
         igual("0", "" + executor.ejecutarJobs(ahora.minusSeconds(120)));
         sql("BEGIN");
+        sql("CREATE TABLE nadie_mas_escribe (x INT)");
         igual("0", "" + executor.ejecutarJobs(ahora.plus(Duration.ofHours(3))));
         sql("ROLLBACK");
         igual("2", "" + executor.ejecutarJobs(ahora.plus(Duration.ofHours(3))));

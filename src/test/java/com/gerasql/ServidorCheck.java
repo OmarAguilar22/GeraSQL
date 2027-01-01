@@ -271,15 +271,15 @@ public class ServidorCheck {
                 comprobar(ana.execute("SELECT COUNT(*) FROM t").endsWith("2\t"), "ana no debe ver lo no confirmado");
                 comprobar(System.nanoTime() - antes < 700_000_000, "ana no debe esperar");
 
-                // Escribir sí espera
+                // Cambiar lo que otro cambió sí espera
                 String[] escrito = new String[1];
-                Thread espera = new Thread(() -> escrito[0] = ana.execute("INSERT INTO t VALUES (50, 'x')"));
+                Thread espera = new Thread(() -> escrito[0] = ana.execute("INSERT INTO t VALUES (2, 'x')"));
                 espera.start();
                 espera.join(700);
                 comprobar(escrito[0] == null, "ana debía esperar para escribir");
-                admin.execute("ROLLBACK");
+                admin.execute("COMMIT");
                 espera.join();
-                admin.execute("DELETE FROM t WHERE id = 50");
+                admin.execute("INSERT INTO t VALUES (1, 'x')");
 
                 // Un resultado grande llega en varias partes
                 int[] partes = new int[1];
@@ -294,7 +294,8 @@ public class ServidorCheck {
                 // Una transacción abandonada se deshace sola
                 ana.execute("BEGIN");
                 ana.execute("INSERT INTO t VALUES (3, 'x')");
-                admin.execute("DELETE FROM t WHERE id = 99");
+                admin.execute("INSERT INTO t VALUES (3, 'de admin')");
+                admin.execute("DELETE FROM t WHERE id = 3");
                 comprobar(admin.execute("SELECT COUNT(*) FROM t").endsWith("2\t"), "transacción abandonada");
                 falla("conexión cortada", () -> ana.execute("COMMIT"));
             }
