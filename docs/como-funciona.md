@@ -171,7 +171,7 @@ sequenceDiagram
 | Después de guardar el WAL | Se lee el WAL y se recupera el cambio |
 | Mientras se pasa al archivo | El WAL sigue entero: se vuelve a pasar |
 
-Asegurar que algo está de verdad en el disco es lento. Si varios clientes terminan a la vez, se espera una sola vez para todos. Eso se llama *group commit*.
+Asegurar que algo está de verdad en el disco es lento. Si varios clientes terminan a la vez, se espera una sola vez para todos. Eso se llama *group commit*. Sus páginas también se cifran y se escriben juntas, una sola vez aunque varios cambiaran la misma.
 
 Cuando el WAL pasa de 16 MB, sus páginas se llevan al archivo y vuelve a empezar vacío.
 
@@ -200,7 +200,7 @@ Para escribir, cada transacción trabaja sobre **su propia copia** de las págin
 3. Si Luis quiere la fila 1 antes de que Ana confirme, espera.
 4. Si Ana espera a Luis y Luis a Ana, ninguno terminaría nunca. Es un **abrazo mortal** (*deadlock*). GeraSQL lo nota porque las esperas forman un círculo, y revierte una de las dos.
 
-Las instrucciones que escriben se ejecutan de una en una, pero una transacción abierta no estorba entre una instrucción y la siguiente. Una base de datos grande ejecuta varias a la vez, y ese es ahora el límite principal.
+Las instrucciones cambian las filas de una en una, pero una transacción abierta no estorba entre una instrucción y la siguiente. Un `UPDATE` que recorre la tabla busca antes sus filas en una foto, sin hacer esperar a nadie. Cuando le toca escribir, solo vuelve a mirar las páginas que cambiaron desde la foto. Una base de datos grande ejecuta varias a la vez, y ese es ahora el límite principal.
 
 **Código:** `Pager.Instantanea` y `Pager.Escritura` en `storage/Pager.java`, `storage/Transaccion.java` y `Executor.java`.
 

@@ -54,6 +54,7 @@ import java.util.function.BinaryOperator;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
@@ -241,6 +242,12 @@ public class Interprete {
     private final Rutinas rutinas;
     private final Planificador planificador;
 
+    // Con menos filas se tarda más en preparar la foto que en recorrer la tabla
+    private static final int MIN_ADELANTO = 1000;
+
+    private Adelanto adelanto;
+    private IntPredicate cambiada;
+
     // null si se toman con el mismo catálogo
     private ToLongFunction<String> secuenciaAparte;
 
@@ -283,13 +290,17 @@ public class Interprete {
         this.secuenciaAparte = secuenciaAparte;
     }
 
-    public void ejecutar(Statement stmt, User usuario, ZoneId zona, boolean json, Consumer<String> salida) {
-
+    private void empezar(ZoneId zona) {
         this.zona = zona;
         ahora = Instant.now().truncatedTo(ChronoUnit.MICROS);
         vencimiento = System.nanoTime() + limite;
         enUso.clear();
         agrupacion = null;
+    }
+
+    public void ejecutar(Statement stmt, User usuario, ZoneId zona, boolean json, Consumer<String> salida) {
+
+        empezar(zona);
 
         Contexto contexto = new Contexto(List.of(usuario), false, 0, null, null, null);
 
@@ -1615,26 +1626,125 @@ public class Interprete {
                 .orElseThrow(() -> new IllegalStateException("Falta un índice en " + schema.getTableName()));
     }
 
-    private List<StorageEngine.Ubicacion> buscar(
+    // Las filas que cumplían un WHERE en una foto de la base, por páginas y en orden
+    public record Adelanto(Expression where, LinkedHashMap<Integer, List<StorageEngine.Ubicacion>> filas) {
+    }
+
+    // Busca las filas de un UPDATE o DELETE en una foto, sin hacer esperar a quien escribe. Al ejecutarlo solo habrá que
+    // volver a mirar las páginas que cambiaron. null si no compensa o el WHERE depende de algo más que de la fila
+    public Adelanto adelantar(Statement stmt, User usuario, ZoneId zona) {
+
+        Expression where = stmt instanceof Update u ? u.getWhere() : stmt instanceof Delete d ? d.getWhere() : null;
+
+        if (where == null || !dependeSoloDeLaFila(where)) {
+            return null;
+        }
+
+        empezar(zona);
+
+        String tabla = stmt instanceof Update u ? u.getTableName() : ((Delete) stmt).getTableName();
+        Contexto contexto = new Contexto(List.of(usuario), false, 0, null, null, null);
+        TableSchema schema = abrir(tabla, stmt instanceof Update ? Privilege.UPDATE : Privilege.DELETE, contexto);
+        abrir(tabla, Privilege.SELECT, contexto);
+
+        if (storage.estimarFilas(schema) < MIN_ADELANTO) {
+            return null;
+        }
+
+        Ambito ambito = new Ambito(null);
+        Ambito.Fuente fuente = new Ambito.Fuente(tabla, schema.getColumnas());
+        ambito.agregar(fuente);
+        Planificador.Plan plan = planear(schema, fuente, where, ambito, contexto);
+
+        if (!plan.entera()) {
+            return null;
+        }
+
+        LinkedHashMap<Integer, List<StorageEngine.Ubicacion>> filas = new LinkedHashMap<>();
+
+        for (int id = schema.getFirstPageId(); id != -1; id = storage.paginaSiguiente(id)) {
+            filas.put(id, queCumplen(storage.filasDePagina(schema, id), fuente, plan));
+        }
+
+        return new Adelanto(where, filas);
+    }
+
+    // cambiada dice si una página ya no es la de la foto. adelanto es null si no lo hay
+    public void setAdelanto(Adelanto adelanto, IntPredicate cambiada) {
+        this.adelanto = adelanto;
+        this.cambiada = cambiada;
+    }
+
+    private static boolean dependeSoloDeLaFila(Expression expresion) {
+        return switch (expresion) {
+            case Expression.Literal literal -> true;
+            case Expression.Nombre nombre -> true;
+            case Expression.Binaria b -> dependeSoloDeLaFila(b.izquierda()) && dependeSoloDeLaFila(b.derecha());
+            case Expression.Negacion negacion -> dependeSoloDeLaFila(negacion.expresion());
+            case Expression.EsNulo esNulo -> dependeSoloDeLaFila(esNulo.expresion());
+            case Expression.Conversion conversion -> dependeSoloDeLaFila(conversion.expresion());
+            case Expression.EnLista l -> dependeSoloDeLaFila(l.expresion())
+                    && l.valores().stream().allMatch(Interprete::dependeSoloDeLaFila);
+            case Expression.Entre e -> dependeSoloDeLaFila(e.expresion()) && dependeSoloDeLaFila(e.desde())
+                    && dependeSoloDeLaFila(e.hasta());
+            case Expression.Llamada llamada -> Funciones.existe(llamada.nombre())
+                    && !llamada.nombre().equalsIgnoreCase("NEXTVAL")
+                    && llamada.argumentos().stream().allMatch(Interprete::dependeSoloDeLaFila);
+            default -> false;
+        };
+    }
+
+    private Planificador.Plan planear(
             TableSchema schema, Ambito.Fuente fuente, Expression where, Ambito ambito, Contexto contexto
     ) {
-
-        Planificador.Plan plan = planificador.planificar(
+        return planificador.planificar(
                 List.of(new Planificador.Tabla(fuente, schema, false, false, List.of())),
                 filtros(where, ambito, contexto), false, null, List.of(), false
         );
+    }
 
-        Planificador.Nivel nivel = plan.niveles().get(0);
+    private List<StorageEngine.Ubicacion> queCumplen(
+            Iterable<StorageEngine.Ubicacion> filas, Ambito.Fuente fuente, Planificador.Plan plan
+    ) {
+
         List<StorageEngine.Ubicacion> encontradas = new ArrayList<>();
 
-        for (StorageEngine.Ubicacion ubicacion : nivel.acceso().get()) {
+        for (StorageEngine.Ubicacion ubicacion : filas) {
 
             comprobarTiempo();
             fuente.fila = ubicacion.fila().getValores();
 
-            if (cumplen(nivel.despues())) {
+            if (cumplen(plan.niveles().get(0).despues())) {
                 encontradas.add(ubicacion);
             }
+        }
+
+        return encontradas;
+    }
+
+    private List<StorageEngine.Ubicacion> buscar(
+            TableSchema schema, Ambito.Fuente fuente, Expression where, Ambito ambito, Contexto contexto
+    ) {
+
+        Planificador.Plan plan = planear(schema, fuente, where, ambito, contexto);
+
+        // Un trigger tiene su propio WHERE
+        if (adelanto == null || adelanto.where() != where) {
+            return queCumplen(plan.niveles().get(0).acceso().get(), fuente, plan);
+        }
+
+        List<StorageEngine.Ubicacion> encontradas = new ArrayList<>();
+        int ultima = -1;
+
+        for (Map.Entry<Integer, List<StorageEngine.Ubicacion>> pagina : adelanto.filas().entrySet()) {
+            ultima = pagina.getKey();
+            encontradas.addAll(!cambiada.test(ultima) ? pagina.getValue()
+                    : queCumplen(storage.filasDePagina(schema, ultima), fuente, plan));
+        }
+
+        // Las que se añadieron después de la foto
+        for (int id = storage.paginaSiguiente(ultima); id != -1; id = storage.paginaSiguiente(id)) {
+            encontradas.addAll(queCumplen(storage.filasDePagina(schema, id), fuente, plan));
         }
 
         return encontradas;

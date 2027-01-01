@@ -171,7 +171,7 @@ What happens if the power goes out?
 | After the WAL is saved | The WAL is read and the change is recovered |
 | While copying to the file | The WAL is still whole: it is copied again |
 
-Making sure that something is really on disk is slow. If several clients finish at once, there is a single wait for all of them. That is called *group commit*.
+Making sure that something is really on disk is slow. If several clients finish at once, there is a single wait for all of them. That is called *group commit*. Their pages are also encrypted and written together, only once even if several clients changed the same one.
 
 When the WAL grows beyond 16 MB, its pages are moved to the file and it starts again empty.
 
@@ -200,7 +200,7 @@ To write, each transaction works on **its own copy** of the pages it changes, an
 3. If Luis wants row 1 before Ana commits, he waits.
 4. If Ana waits for Luis and Luis waits for Ana, neither would ever finish. This is a **deadlock**. GeraSQL notices because the waits form a circle, and rolls one of them back.
 
-Statements that write run one by one, but an open transaction does not get in the way between one statement and the next. A large database runs several at once, and that is now the main limit.
+Statements change rows one by one, but an open transaction does not get in the way between one statement and the next. An `UPDATE` that scans the table first finds its rows in a snapshot, without making anyone wait. When its turn to write comes, it only looks again at the pages that changed since the snapshot. A large database runs several at once, and that is now the main limit.
 
 **Code:** `Pager.Instantanea` and `Pager.Escritura` in `storage/Pager.java`, `storage/Transaccion.java` and `Executor.java`.
 
