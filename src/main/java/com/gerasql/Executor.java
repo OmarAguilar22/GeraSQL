@@ -116,6 +116,9 @@ public class Executor implements Conexion {
 
     private static final int ESPERA_TURNO = 10;
 
+    // La transacción que conserva el turno hasta terminar, o null
+    private volatile Transaccion exclusiva;
+
     private static final String OCUPADA = "La base está ocupada con la transacción de otro usuario: inténtalo de nuevo";
 
     // La que tiene el turno
@@ -209,6 +212,17 @@ public class Executor implements Conexion {
                 return;
             }
 
+            // COMMIT y ROLLBACK sí: terminan ya
+            if (transaccion != null && transaccion.isVencida() && !(stmt instanceof Transaction)) {
+                close();
+                throw new IllegalStateException("La transacción duraba demasiado y otros la esperaban: se revirtió");
+            }
+
+            // Fuera del turno: tarda a propósito
+            if (stmt instanceof AlterUser alter) {
+                comprobarActual(alter);
+            }
+
             // Un SELECT con NEXTVAL también escribe
             boolean consulta = (stmt instanceof Select || stmt instanceof Explain || stmt instanceof Export
                     || stmt instanceof Show)
@@ -231,6 +245,22 @@ public class Executor implements Conexion {
 
             if (!consulta) {
                 salida.accept(resultado.toString());
+            }
+        }
+
+        // Quien encuentre una sesión abierta no debe poder quedarse con la cuenta
+        private void comprobarActual(AlterUser alter) {
+
+            boolean propia = normalizar(alter.nombre()).equals(usuario);
+
+            if (propia != (alter.actual() != null)) {
+                throw new IllegalArgumentException(propia
+                        ? "Para cambiar tu contraseña, añade al final REPLACE 'la actual'"
+                        : "REPLACE solo sirve para cambiar tu propia contraseña");
+            }
+
+            if (propia && !credencial.acepta(usuario, alter.actual().toCharArray())) {
+                throw new SecurityException("La contraseña actual no es correcta");
             }
         }
 
@@ -275,6 +305,7 @@ public class Executor implements Conexion {
                             puerta = true;
                             bloqueos.exigirSolo(actual);
                             actual.hacerExclusiva();
+                            exclusiva = enTransaccion ? actual : null;
                         }
 
                         // Si cambió alguna tabla, lo encontrado puede no servir
@@ -329,6 +360,7 @@ public class Executor implements Conexion {
                     }
 
                     repetir.run();
+                    titulares.forEach(Transaccion::esperada);
 
                     try {
                         if (!bloqueos.esperar(titulares, limite)) {
@@ -463,6 +495,10 @@ public class Executor implements Conexion {
                     libres.push(propio);
                 } else {
                     propio.escritura.close();
+                }
+
+                if (isExclusiva()) {
+                    exclusiva = null;
                 }
 
                 bloqueos.terminar(transaccion);
@@ -744,6 +780,13 @@ public class Executor implements Conexion {
     }
 
     private void tomarTurno() {
+
+        Transaccion titular = exclusiva;
+
+        if (titular != null) {
+            titular.esperada();
+        }
+
         try {
             if (!turno.tryAcquire(ESPERA_TURNO, TimeUnit.SECONDS)) {
                 throw new IllegalStateException(OCUPADA);
@@ -929,6 +972,11 @@ public class Executor implements Conexion {
         this.limite = limite;
         interprete.setLimite(limite);
         libres.forEach(libre -> libre.interprete.setLimite(limite));
+    }
+
+    // Para las pruebas
+    void setMaximoTransaccion(Duration maximo) {
+        bloqueos.setMaximo(maximo);
     }
 
     public boolean isFallido() {
