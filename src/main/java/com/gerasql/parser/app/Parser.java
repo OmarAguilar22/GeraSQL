@@ -176,6 +176,13 @@ public class Parser {
         return expresion;
     }
 
+    // La condición de un CHECK
+    public Expression parseCheck() {
+        Expression expresion = parseExpresion();
+        expect("EOF");
+        return expresion;
+    }
+
     public Statement parse() {
 
         Statement resultado = switch (palabra(peek())) {
@@ -198,12 +205,12 @@ public class Parser {
                 advance();
                 String que = palabra(advance());
                 yield switch (que) {
-                    case "COLUMNS", "INDEXES", "SEQUENCES" -> new Show(que);
+                    case "COLUMNS", "INDEXES", "SEQUENCES", "CHECKS" -> new Show(que);
                     case "FOREIGN" -> {
                         expectPalabra("KEYS");
                         yield new Show("FOREIGN KEYS");
                     }
-                    default -> throw error("Se esperaba COLUMNS, INDEXES, FOREIGN KEYS o SEQUENCES");
+                    default -> throw error("Se esperaba COLUMNS, INDEXES, FOREIGN KEYS, CHECKS o SEQUENCES");
                 };
             }
             case "BEGIN", "COMMIT", "ROLLBACK" -> new Transaction(Transaction.Tipo.valueOf(palabra(advance())));
@@ -370,8 +377,8 @@ public class Parser {
             return new GrantCreate(conceder, creacion, identificador());
         }
 
-        Set<Privilege> privilegios = avanzarSiPalabra("ALL")
-                ? EnumSet.allOf(Privilege.class)
+        Set<Privilege> privilegios = avanzarSiPalabra("EXECUTE") ? Set.of(Privilege.EXECUTE)
+                : avanzarSiPalabra("ALL") ? Privilege.DE_TABLA
                 : EnumSet.copyOf(lista(this::parsePrivilegio));
 
         expectPalabra("ON");
@@ -483,6 +490,8 @@ public class Parser {
                 restricciones.add(new Constraint.Index(null, true, false, List.of(columna)));
             } else if (esPalabra("REFERENCES")) {
                 restricciones.add(parseReferencia(List.of(columna)));
+            } else if (avanzarSiPalabra("CHECK")) {
+                restricciones.add(parseCondicion(null));
             } else {
                 return defecto;
             }
@@ -490,8 +499,37 @@ public class Parser {
     }
 
 
-    // PRIMARY KEY (...) o FOREIGN KEY (...). Devuelve null si es otra cosa: "primary INT" es una columna
+    private Constraint.Check parseCondicion(String nombre) {
+
+        expect("LPAREN");
+
+        int desde = posicion;
+
+        parseExpresion();
+
+        String condicion = textoDesde(desde);
+
+        expect("RPAREN");
+
+        return new Constraint.Check(nombre, condicion);
+    }
+
+
+    // PRIMARY KEY (...), FOREIGN KEY (...) o [CONSTRAINT nombre] CHECK (...).
+    // Devuelve null si es otra cosa: "primary INT" es una columna
     private Constraint parseRestriccion() {
+
+        if (esPalabra("CHECK") && tokens.get(posicion + 1).getTipo().equals("LPAREN")) {
+            advance();
+            return parseCondicion(null);
+        }
+
+        if (esPalabra("CONSTRAINT") && palabra(tokens.get(Math.min(posicion + 2, tokens.size() - 1))).equals("CHECK")) {
+            advance();
+            String nombre = identificador();
+            advance();
+            return parseCondicion(nombre);
+        }
 
         if (!palabra(tokens.get(Math.min(posicion + 1, tokens.size() - 1))).equals("KEY")) {
             return null;
@@ -588,6 +626,10 @@ public class Parser {
 
         if (avanzarSiPalabra("DROP")) {
 
+            if (avanzarSiPalabra("CONSTRAINT")) {
+                return new AlterTable(tableName, new Constraint.QuitarCheck(identificador()));
+            }
+
             avanzarSiPalabra("COLUMN");
 
             boolean siExiste = avanzarSiPalabra("IF");
@@ -660,6 +702,11 @@ public class Parser {
 
         parseSuma();
 
+        return textoDesde(desde);
+    }
+
+
+    private String textoDesde(int desde) {
         return tokens.subList(desde, posicion).stream()
                 .map(t -> t.getTipo().equals("STRING") ? "'" + t.getValor().replace("'", "''") + "'" : t.getValor())
                 .collect(Collectors.joining(" "));

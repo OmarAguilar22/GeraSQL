@@ -10,7 +10,9 @@ import java.io.UncheckedIOException;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 // Exporta e importa la base en un archivo SQL del equipo del cliente, también si está conectado por red
 class Respaldo {
@@ -71,7 +73,26 @@ class Respaldo {
                 if (conexion.isEnTransaccion()) {
                     conexion.execute("ROLLBACK");
                 }
-                throw e;
+                throw new IllegalArgumentException("No se importó nada. " + e.getMessage(), e);
+            }
+        }
+    }
+
+    // Al crear la base. Sin transacción: dentro de una no se pueden crear usuarios
+    static void iniciar(Conexion conexion, Path carpeta) throws IOException {
+
+        List<Path> archivos;
+
+        try (Stream<Path> todos = Files.list(carpeta)) {
+            archivos = todos.filter(a -> a.toString().endsWith(".sql")).sorted().toList();
+        }
+
+        for (Path archivo : archivos) {
+            try (Reader entrada = Files.newBufferedReader(archivo)) {
+                System.out.println(archivo.getFileName() + ": " + ejecutar(conexion, entrada) + " instrucciones");
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(archivo + ": " + e.getMessage()
+                        + ". La base quedó a medias: corrige el archivo, bórrala y empieza de nuevo", e);
             }
         }
     }
@@ -88,8 +109,9 @@ class Respaldo {
 
             linea += c == '\n' ? 1 : 0;
 
-            // Entre instrucciones no cuentan los espacios ni la marca de UTF-8 de Windows
-            if (sql.isEmpty() && (Character.isWhitespace(c) || c == '\uFEFF')) {
+            // Entre instrucciones no cuentan los espacios, la marca de UTF-8 de Windows
+            // ni la / con que la consola termina un programa
+            if (sql.isEmpty() && (Character.isWhitespace(c) || c == '\uFEFF' || c == '/')) {
                 continue;
             }
 
@@ -132,7 +154,7 @@ class Respaldo {
 
         // Dejarían la importación a medias
         if (TRANSACCION.matcher(sql).lookingAt()) {
-            throw new IllegalArgumentException("No se importó nada. Línea " + linea
+            throw new IllegalArgumentException("Línea " + linea
                     + ": el archivo no puede llevar BEGIN, COMMIT ni ROLLBACK");
         }
 
@@ -141,7 +163,7 @@ class Respaldo {
         } catch (UncheckedIOException e) {
             throw e;
         } catch (RuntimeException e) {
-            throw new IllegalArgumentException("No se importó nada. Línea " + linea + ": " + e.getMessage(), e);
+            throw new IllegalArgumentException("Línea " + linea + ": " + e.getMessage(), e);
         }
     }
 

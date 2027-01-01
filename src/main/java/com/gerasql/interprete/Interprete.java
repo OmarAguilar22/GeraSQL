@@ -1,6 +1,7 @@
 package com.gerasql.interprete;
 
 import com.gerasql.catalog.Catalog;
+import com.gerasql.catalog.Check;
 import com.gerasql.catalog.ForeignKey;
 import com.gerasql.catalog.Index;
 import com.gerasql.catalog.TableSchema;
@@ -316,6 +317,7 @@ public class Interprete {
                 case "COLUMNS" -> columnasVisibles(usuario);
                 case "INDEXES" -> indicesVisibles(usuario);
                 case "FOREIGN KEYS" -> foraneasVisibles(usuario);
+                case "CHECKS" -> checksVisibles(usuario);
                 default -> secuenciasVisibles(usuario);
             }, json, salida);
         } else if (stmt instanceof Explain explain) {
@@ -469,6 +471,15 @@ public class Interprete {
         return new Consulta(List.of(new Column("tabla", "TEXT"), new Column("numero", "INT"), new Column("posicion", "INT"),
                 new Column("columna", "TEXT"), new Column("otra_tabla", "TEXT"), new Column("otra_columna", "TEXT"),
                 new Column("cascada", "BOOL")), destino -> filas.stream().allMatch(destino), List.of());
+    }
+
+    private Consulta checksVisibles(User usuario) {
+
+        List<Row> filas = tablasVisibles(usuario).stream().flatMap(tabla -> tabla.getChecks().stream()
+                .map(check -> new Row(List.of(tabla.getTableName(), check.nombre(), check.expresion())))).toList();
+
+        return new Consulta(List.of(new Column("tabla", "TEXT"), new Column("nombre", "TEXT"), new Column("condicion", "TEXT")),
+                destino -> filas.stream().allMatch(destino), List.of());
     }
 
     private Consulta secuenciasVisibles(User usuario) {
@@ -1265,11 +1276,14 @@ public class Interprete {
             nuevas.add(nueva);
         }
 
+        Consumer<List<Object>> checks = checks(schema);
+
         bloquear(schema, () -> {
 
             for (List<Object> nueva : nuevas) {
                 comprobarTiempo();
                 disparar(true, Privilege.INSERT, schema, null, nueva, contexto);
+                checks.accept(nueva);
                 storage.insertar(schema, nueva);
             }
 
@@ -1317,6 +1331,69 @@ public class Interprete {
         if (expresion instanceof Expression.Literal) {
             asignable(columna, compilada.valor().get());
         }
+    }
+
+    // Lanza si una fila no cumple un CHECK. Como en PostgreSQL, un resultado NULL se admite
+    Consumer<List<Object>> checks(TableSchema schema) {
+
+        if (schema.getChecks().isEmpty()) {
+            return fila -> { };
+        }
+
+        Ambito.Fuente fuente = new Ambito.Fuente(schema.getTableName(), schema.getColumnas());
+        Map<Check, Supplier<Object>> condiciones = new LinkedHashMap<>();
+        schema.getChecks().forEach(check -> condiciones.put(check, compilar(check, fuente).valor()));
+
+        return fila -> {
+            fuente.fila = fila;
+            condiciones.forEach((check, condicion) -> {
+                if (Boolean.FALSE.equals(condicion.get())) {
+                    throw new IllegalArgumentException("La fila no cumple el CHECK " + check.nombre() + " de "
+                            + schema.getTableName() + ": " + check.expresion());
+                }
+            });
+        };
+    }
+
+    // Solo usa la fila y funciones del sistema, así que no necesita permisos
+    private Compilada compilar(Check check, Ambito.Fuente fuente) {
+        Ambito ambito = new Ambito(null);
+        ambito.agregar(fuente);
+        return compilar(new Parser(Lexer.analizar(check.expresion())).parseCheck(), ambito,
+                new Contexto(List.of(User.SISTEMA), true, 0, null, null, null));
+    }
+
+    void comprobarCheck(TableSchema schema, Check check) {
+
+        if (!esDeLaFila(new Parser(Lexer.analizar(check.expresion())).parseCheck())) {
+            throw new IllegalArgumentException(
+                    "Un CHECK solo admite columnas de su tabla, valores y funciones del sistema: " + check.expresion());
+        }
+
+        String tipo = compilar(check, new Ambito.Fuente(schema.getTableName(), schema.getColumnas())).tipo();
+
+        if (!"BOOL".equals(tipo)) {
+            throw new IllegalArgumentException("Un CHECK debe ser una condición: " + check.expresion());
+        }
+    }
+
+    private static boolean esDeLaFila(Expression expresion) {
+        return switch (expresion) {
+            case Expression.Nombre nombre -> nombre.calificador() == null;
+            case Expression.Binaria b -> esDeLaFila(b.izquierda()) && esDeLaFila(b.derecha());
+            case Expression.Negacion negacion -> esDeLaFila(negacion.expresion());
+            case Expression.EsNulo nulo -> esDeLaFila(nulo.expresion());
+            case Expression.Conversion conversion -> esDeLaFila(conversion.expresion());
+            case Expression.EnLista lista -> esDeLaFila(lista.expresion())
+                    && lista.valores().stream().allMatch(Interprete::esDeLaFila);
+            case Expression.Caso caso -> (caso.operando() == null || esDeLaFila(caso.operando()))
+                    && caso.ramas().stream().allMatch(r -> esDeLaFila(r.cuando()) && esDeLaFila(r.entonces()))
+                    && (caso.sino() == null || esDeLaFila(caso.sino()));
+            case Expression.Llamada llamada -> Funciones.existe(llamada.nombre())
+                    && !llamada.nombre().equalsIgnoreCase("NEXTVAL")
+                    && llamada.argumentos().stream().allMatch(Interprete::esDeLaFila);
+            default -> esConstante(expresion);
+        };
     }
 
     // Pone el DEFAULT de una columna recién añadida, la última, en las filas que ya estaban
@@ -1462,10 +1539,13 @@ public class Interprete {
             nuevas.add(nueva);
         }
 
+        Consumer<List<Object>> checks = checks(schema);
+
         bloquear(schema, () -> {
 
             for (int i = 0; i < nuevas.size(); i++) {
                 disparar(true, Privilege.UPDATE, schema, encontradas.get(i).fila().getValores(), nuevas.get(i), contexto);
+                checks.accept(nuevas.get(i));
             }
 
             storage.actualizar(schema, encontradas, nuevas);
@@ -1876,6 +1956,9 @@ public class Interprete {
 
         List<User> usuarios = new ArrayList<>(contexto.usuarios());
         User dueno = rutinas.dueno(rutina);
+
+        // Con EXECUTE basta el permiso del dueño
+        usuarios.removeIf(u -> catalog.puedeEjecutar(u, rutina.paquete() == null ? rutina.nombre() : rutina.paquete()));
 
         if (!usuarios.contains(dueno)) {
             usuarios.add(dueno);
@@ -2542,7 +2625,7 @@ public class Interprete {
     // Un texto escrito en la consulta se convierte al tipo con el que se compara: fecha > '2026-01-31'
     private Compilada adaptar(Compilada compilada, Expression expresion, String tipo) {
 
-        if (tipo == null || Tipos.esNumerico(tipo) || tipo.equals("TEXT")
+        if (tipo == null || Tipos.esNumerico(tipo) && !tipo.equals("DECIMAL") || tipo.equals("TEXT")
                 || !(expresion instanceof Expression.Literal literal) || !(literal.valor() instanceof String)) {
             return compilada;
         }
@@ -2791,8 +2874,13 @@ public class Interprete {
     }
 
     private static void comprobarTipo(Column columna, String tipo) {
-        boolean convertible = Tipos.esEntero(columna.getTipo()) ? Tipos.esEntero(tipo)
-                : Tipos.esNumerico(columna.getTipo()) ? Tipos.esNumerico(tipo) : "TEXT".equals(tipo);
+        boolean convertible = switch (columna.getTipo()) {
+            case "INT", "BIGINT" -> Tipos.esEntero(tipo);
+            case "FLOAT" -> Tipos.esNumerico(tipo);
+            case "DECIMAL" -> Tipos.esNumerico(tipo) || "TEXT".equals(tipo);
+            case "TIMESTAMP" -> "TEXT".equals(tipo) || "TIMESTAMPTZ".equals(tipo);
+            default -> "TEXT".equals(tipo);
+        };
 
         if (tipo != null && !tipo.equals(columna.getTipo()) && !convertible) {
             throw new IllegalArgumentException(

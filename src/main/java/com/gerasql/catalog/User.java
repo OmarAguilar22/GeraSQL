@@ -13,7 +13,7 @@ import java.util.TreeMap;
 public class User {
 
     // Dueño de lo que crean los administradores
-    static final User SISTEMA = new User("SISTEMA", true);
+    public static final User SISTEMA = new User("SISTEMA", true);
 
     private final String nombre;
     private final boolean admin;
