@@ -253,9 +253,12 @@ flowchart LR
 
 - **La huella** identifica al servidor, como en SSH. Si cambia, el cliente no se conecta.
 - **La clave de red** es un secreto que copias una vez a cada equipo. Sin ella no se llega ni a probar contraseñas.
+- **Límites:** admite 50 sesiones por red y otras 50 del mismo equipo (configurable con `GERASQL_CONEXIONES`), y cada IP puede abrir 50 conexiones sin iniciar sesión.
+- **Réplicas:** una copia se conecta como un cliente más, compara las huellas de sus páginas y recibe solo las que cambiaron; después solo admite lecturas.
+- **Protocolo de PostgreSQL:** en otro puerto opcional (`GERASQL_POSTGRES`), el servidor entiende el protocolo 3.0 para librerías que ya lo hablan.
 - Los resultados grandes se envían por partes, para no llenar la memoria.
 
-**Código:** `Servidor.java`, `Cliente.java`, `Canal.java`, `Tls.java` y `ClaveDeRed.java`.
+**Código:** `Servidor.java`, `Cliente.java`, `Canal.java`, `Tls.java`, `ClaveDeRed.java`, `Replica.java` y `Postgres.java`.
 
 ### El protocolo
 
@@ -345,6 +348,7 @@ Cuenta otra vez las filas: no falta ninguna.
 5. `storage/ArbolB.java`: el algoritmo más interesante.
 6. `interprete/Planificador.java` e `interprete/Interprete.java`.
 7. `storage/Wal.java` y `storage/Pager.java`: lo más difícil. Déjalo para el final.
+8. `Replica.java` y `Postgres.java`: cómo se sincroniza una copia y cómo se atiende a los clientes de PostgreSQL.
 
 Las pruebas de `src/test` también enseñan: muestran qué debe pasar en cada caso, y qué debe fallar.
 
@@ -363,4 +367,5 @@ Las pruebas de `src/test` también enseñan: muestran qué debe pasar en cada ca
 | MVCC | Guardar varias versiones para que leer no espere a escribir |
 | Catálogo | Dónde la base recuerda qué tablas y permisos hay |
 | Esquema | Grupo de tablas con un nombre: `ventas.clientes` |
+| Réplica | Copia de solo lectura que sigue a otro servidor |
 | Bloque anónimo | Programa que se ejecuta una vez y no se guarda |

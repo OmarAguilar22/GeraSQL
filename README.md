@@ -10,9 +10,10 @@ A SQL database engine written in Java 21, with no dependencies. It is meant for 
 
 - **Always encrypted:** every page of the file uses AES-256-GCM.
 - **Transactions:** `BEGIN`, `COMMIT` and `ROLLBACK`, with crash recovery. Several can write at the same time, and reads never wait for writes.
-- **SQL:** inner, left, right and full joins, subqueries, indexes, foreign keys, functions, procedures, packages, anonymous blocks, triggers, scheduled jobs and schemas.
+- **SQL:** inner, left, right and full joins, `WITH`, window functions, `ON CONFLICT`, `RETURNING`, subqueries, indexes, foreign keys, functions, procedures, packages, anonymous blocks, triggers, scheduled jobs and schemas.
 - **Types:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, dates with time zones, and text in any language.
 - **Users and permissions** per table and per kind of object.
+- **Server:** read-only replicas to share out queries and an optional PostgreSQL protocol.
 
 The console and its error messages are in Spanish.
 
@@ -437,6 +438,7 @@ The query must use the same expression as the index, with the same `CAST` if it 
 | Function | Result |
 |---|---|
 | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` | Aggregates |
+| `STRING_AGG(t, separator)` | Joins texts from several rows into one; accepts `ORDER BY` |
 | `UPPER(t)`, `LOWER(t)`, `UNACCENT(t)` | Upper case, lower case and text without accents |
 | `TRIM(t)`, `LTRIM(t)`, `RTRIM(t)` | Remove the spaces on both sides, at the start or at the end |
 | `SUBSTRING(t, start, length)` | Part of a text. The first letter is 1; without `length`, up to the end |
@@ -446,6 +448,7 @@ The query must use the same expression as the index, with the same `CAST` if it 
 | `ABS(n)`, `MOD(a, b)` | Value without its sign and remainder of the division |
 | `LENGTH(v)` | Characters in a text or bytes in a `BLOB` |
 | `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE` | Current moment and date |
+| `TO_CHAR(value, pattern)`, `DATE_TRUNC(field, date)` | Format dates and numbers, and truncate a date |
 | `GEN_RANDOM_UUID()` | A new `UUID` |
 | `GEN_KEY_PAIR()`, `ENCRYPT(t, public)`, `DECRYPT(b, private)` | [Value encryption](#encrypting-a-value) |
 
@@ -734,7 +737,7 @@ The result is text, and there are no parameters yet. **Do not paste data typed b
 
 ## Using it from other languages
 
-Each language has its own connector, in a separate repository with its instructions and examples (in Spanish).
+Each language has its own connector, in a separate repository with its instructions and examples in English and Spanish.
 
 | Language | Repository |
 |---|---|
@@ -784,6 +787,7 @@ with gerasql.conectar(host='192.168.0.10', port=5454,
 
 - **Values go separately, with `?`.** The connector escapes them and prevents SQL injection. In Node.js they are written inside the query: ``db.query`... WHERE cliente = ${nombre}` ``.
 - **Types are kept** in almost all of them: an `INT` arrives as a number and `NULL` as the language's null. `DECIMAL` and dates arrive as text, so no digits are lost. In C and C++ everything arrives as text, except `NULL` and the bytes of a `BLOB`.
+- **Reuse the connection:** opening one costs far more than a query, because it checks the password. Open one connection at startup and share it. A transaction (`BEGIN`) belongs to the whole connection: do not use it on a shared one. If it drops, open it again.
 - **Each connection handles one query at a time.**
 - **The Java one includes a JDBC driver and a Hibernate dialect**, with the Criteria API. There is no ODBC driver.
 
