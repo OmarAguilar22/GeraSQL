@@ -10,9 +10,10 @@ Motor de base de datos SQL escrito en Java 21, sin dependencias. Pensado para pr
 
 - **Cifrado siempre:** cada página del archivo va con AES-256-GCM.
 - **Transacciones:** `BEGIN`, `COMMIT` y `ROLLBACK`, con recuperación tras un corte. Varias pueden escribir a la vez, y leer no espera a quien escribe.
-- **SQL:** `JOIN`, `LEFT`, `RIGHT` y `FULL JOIN`, subconsultas, índices, claves foráneas, funciones, procedimientos, paquetes, bloques anónimos, triggers, tareas programadas y esquemas.
+- **SQL:** `JOIN`, `LEFT`, `RIGHT` y `FULL JOIN`, `WITH`, funciones de ventana, `ON CONFLICT`, `RETURNING`, subconsultas, índices, claves foráneas, funciones, procedimientos, paquetes, bloques anónimos, triggers, tareas programadas y esquemas.
 - **Tipos:** `DECIMAL`, `JSON`, `UUID`, `BLOB`, fechas con zona horaria y texto en cualquier idioma.
 - **Usuarios y permisos** por tabla y por tipo de objeto.
+- **Servidor:** réplicas de solo lectura para repartir consultas y protocolo de PostgreSQL opcional.
 
 La rama `master` es siempre la versión estable. Para descargarla:
 
@@ -435,6 +436,7 @@ La consulta debe usar la misma expresión que el índice, con el mismo `CAST` si
 | Función | Resultado |
 |---|---|
 | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` | Agregados |
+| `STRING_AGG(t, separador)` | Junta textos de varias filas en uno; admite `ORDER BY` |
 | `UPPER(t)`, `LOWER(t)`, `UNACCENT(t)` | Mayúsculas, minúsculas y texto sin acentos |
 | `TRIM(t)`, `LTRIM(t)`, `RTRIM(t)` | Quitan los espacios de los dos lados, del principio o del final |
 | `SUBSTRING(t, inicio, largo)` | Parte de un texto. La primera letra es la 1; sin `largo`, hasta el final |
@@ -444,6 +446,7 @@ La consulta debe usar la misma expresión que el índice, con el mismo `CAST` si
 | `ABS(n)`, `MOD(a, b)` | Valor sin signo y resto de la división |
 | `LENGTH(v)` | Caracteres de un texto o bytes de un `BLOB` |
 | `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE` | Momento y fecha actuales |
+| `TO_CHAR(valor, patrón)`, `DATE_TRUNC(campo, fecha)` | Formato de fechas y números, y truncar una fecha |
 | `GEN_RANDOM_UUID()` | Un `UUID` nuevo |
 | `GEN_KEY_PAIR()`, `ENCRYPT(t, publica)`, `DECRYPT(b, privada)` | [Cifrado de valores](#cifrar-un-valor) |
 
@@ -732,7 +735,7 @@ El resultado es texto y todavía no hay parámetros. **No pegues en el SQL datos
 
 ## Usarlo desde otros lenguajes
 
-Cada lenguaje tiene su conector, en un repositorio aparte con sus instrucciones y ejemplos.
+Cada lenguaje tiene su conector, en un repositorio aparte con sus instrucciones y ejemplos en inglés y español.
 
 | Lenguaje | Repositorio |
 |---|---|
@@ -782,6 +785,7 @@ with gerasql.conectar(host='192.168.0.10', port=5454,
 
 - **Los valores van aparte, con `?`.** El conector los escapa y evita la inyección SQL. En Node.js se escriben dentro de la consulta: ``db.query`... WHERE cliente = ${nombre}` ``.
 - **Los tipos se conservan** en casi todos: un `INT` llega como número y `NULL` como el nulo del lenguaje. `DECIMAL` y las fechas llegan como texto, para no perder dígitos. En C y C++ todo llega como texto, salvo `NULL` y los bytes de un `BLOB`.
+- **Reutiliza la conexión:** abrirla cuesta mucho más que una consulta, porque comprueba la contraseña. Abre una conexión al arrancar y compártela. Una transacción (`BEGIN`) es de la conexión entera: no la uses en una compartida. Si se corta, ábrela de nuevo.
 - **Cada conexión atiende una consulta a la vez.**
 - **El de Java incluye un driver JDBC y un dialecto de Hibernate**, con la API Criteria. No hay driver ODBC.
 

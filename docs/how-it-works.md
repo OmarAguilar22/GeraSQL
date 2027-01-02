@@ -253,9 +253,12 @@ flowchart LR
 
 - **The fingerprint** identifies the server, as in SSH. If it changes, the client does not connect.
 - **The network key** is a secret you copy once to each computer. Without it, nobody even gets to try passwords.
+- **Limits:** it accepts 50 sessions over the network and another 50 from the same computer (configurable with `GERASQL_CONEXIONES`), and each IP can open 50 connections without logging in.
+- **Replicas:** a copy connects like just another client, compares the fingerprints of its pages and receives only the ones that changed; after that it only accepts reads.
+- **PostgreSQL protocol:** on another optional port (`GERASQL_POSTGRES`), the server speaks protocol 3.0 for libraries that already use it.
 - Large results are sent in parts, so they do not fill the memory.
 
-**Code:** `Servidor.java`, `Cliente.java`, `Canal.java`, `Tls.java` and `ClaveDeRed.java`.
+**Code:** `Servidor.java`, `Cliente.java`, `Canal.java`, `Tls.java`, `ClaveDeRed.java`, `Replica.java` and `Postgres.java`.
 
 ### The protocol
 
@@ -345,6 +348,7 @@ Count the rows again: none are missing.
 5. `storage/ArbolB.java`: the most interesting algorithm.
 6. `interprete/Planificador.java` and `interprete/Interprete.java`.
 7. `storage/Wal.java` and `storage/Pager.java`: the hardest part. Leave it for last.
+8. `Replica.java` and `Postgres.java`: how a copy is synchronised and how PostgreSQL clients are served.
 
 The tests in `src/test` also teach: they show what must happen in each case, and what must fail.
 
@@ -363,4 +367,5 @@ The tests in `src/test` also teach: they show what must happen in each case, and
 | MVCC | Keeping several versions so that reading does not wait for writing |
 | Catalog | Where the database remembers its tables and permissions |
 | Schema | A named group of tables: `ventas.clientes` |
+| Replica | A read-only copy that follows another server |
 | Anonymous block | A program that runs once and is not stored |
